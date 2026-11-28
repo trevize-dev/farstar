@@ -462,9 +462,37 @@ func buildCreate(spec provider.Spec) (*createRequest, error) {
 		return nil, errf("create", provider.KindInvalid, "environment is %d bytes; boat takes at most %d", size, maxEnvBytes)
 	}
 	if len(spec.Env) > 0 {
-		req.Env = spec.Env
+		req.Env = withPlatformNoProxy(spec.Env)
 	}
 	return req, nil
+}
+
+// platformNoProxy are host suffixes boat's own services in a sandbox must
+// reach directly: its snapshot uploads go to object storage under this
+// suffix. boat applies a sandbox's environment machine-wide, so with an HTTPS
+// proxy in it those services would send their uploads to the proxy, which
+// refuses hosts that are not on the sandbox's grant; the sandbox then has no
+// snapshot and its disk may not survive a stop.
+const platformNoProxy = ".io.cloud.ovh.net"
+
+// withPlatformNoProxy returns env with platformNoProxy added to NO_PROXY and
+// no_proxy when env sends HTTPS through a proxy. env itself is not changed.
+func withPlatformNoProxy(env map[string]string) map[string]string {
+	if env["HTTPS_PROXY"] == "" && env["https_proxy"] == "" {
+		return env
+	}
+	out := make(map[string]string, len(env)+2)
+	for k, v := range env {
+		out[k] = v
+	}
+	for _, name := range []string{"NO_PROXY", "no_proxy"} {
+		if out[name] == "" {
+			out[name] = platformNoProxy
+		} else if !strings.Contains(","+out[name]+",", ","+platformNoProxy+",") {
+			out[name] += "," + platformNoProxy
+		}
+	}
+	return out
 }
 
 func truncate(s string, n int) string {
