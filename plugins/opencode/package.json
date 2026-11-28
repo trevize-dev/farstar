@@ -1,6 +1,6 @@
 {
   "name": "opencode-farstar",
-  "version": "0.1.0",
+  "version": "0.3.2",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
@@ -13,8 +13,8 @@
     "dist"
   ],
   "dependencies": {
-    "@opencode/client": "2.4.1",
-    "@opencode/plugin": "2.4.1",
+    "@opencode/client": "~2.4.1",
+    "@opencode/plugin": "~2.4.1",
     "farstar": "workspace:^"
   },
   "devDependencies": {
@@ -32,6 +32,6 @@
     "test": "vitest run",
     "prepublishOnly": "bun run build:gui"
   },
-  "description": "Run opencode tasks in Farstar cloud sandboxes, from inside opencode.",
+  "description": "Run opencode sessions in Farstar cloud sandboxes from opencode: delegate tasks, and open the sandbox session in OpenCode Desktop.",
   "license": "Apache-2.0"
 }

@@ -1,3 +1,5 @@
+import { type ModelChoice, parseModelRef } from './models.ts'
+
 // Plugin options, from opencode.json:
 //
 //   "plugins": [["opencode-farstar", { "apiUrl": "https://api.farstar.sh", "autoStopMinutes": 30 }]]
@@ -19,9 +21,7 @@ export interface PluginConfig {
   /** Hosts the sandbox may reach besides the model provider's, such as a package registry. */
   readonly allowHosts: readonly string[]
   /** `provider/model` for the sandbox's agent; default: the parent session's model, else opencode's default. */
-  readonly model:
-    | { readonly providerID: string; readonly id: string }
-    | undefined
+  readonly model: ModelChoice | undefined
   /** Extra opencode config for the sandbox (merged into OPENCODE_CONFIG_CONTENT). */
   readonly remoteConfig: { readonly [key: string]: unknown }
   readonly logFile: string | undefined
@@ -46,13 +46,9 @@ function plain(value: unknown): { [key: string]: unknown } {
     : {}
 }
 
-export function parseModel(
-  value: string | undefined,
-): { providerID: string; id: string } | undefined {
-  if (!value) return undefined
-  const slash = value.indexOf('/')
-  if (slash <= 0 || slash === value.length - 1) return undefined
-  return { providerID: value.slice(0, slash), id: value.slice(slash + 1) }
+/** The plugin option `model`: `provider/model`, optionally `#variant`. */
+export function parseModel(value: string | undefined): ModelChoice | undefined {
+  return parseModelRef(value)
 }
 
 export function readConfig(

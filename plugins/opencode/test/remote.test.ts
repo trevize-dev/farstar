@@ -1,11 +1,14 @@
+import { createServer } from 'node:http'
+
 import { describe, expect, it } from 'vitest'
 
 import {
   type RemoteApi,
   type RemoteEventType,
   type RemoteMessage,
-  answerPending,
   awaitOutcome,
+  lastAnswer,
+  pairToken,
   newMessageID,
   promptOnce,
 } from '../src/remote.ts'
@@ -40,9 +43,7 @@ class FakeRemote implements RemoteApi {
       return {}
     },
     form: {
-      list: async () => [],
-      reply: async () => {},
-      cancel: async () => {},
+      list: async (_input: { sessionID: string }): Promise<{ id: string; title: string; fields: unknown }[]> => [],
     },
   }
 
@@ -174,7 +175,7 @@ describe('awaitOutcome', () => {
     expect(await outcome).toEqual({ kind: 'done', text: 'after reconnect' })
   })
 
-  it('stops for a permission prompt, and the answer from the local child resumes the remote', async () => {
+  it('stops for a permission prompt without answering it, and goes on once the user answered in the session', async () => {
     const remote = new FakeRemote()
     const id = newMessageID()
     await promptOnce(remote, 'ses_1', id, 'task')
@@ -185,21 +186,25 @@ describe('awaitOutcome', () => {
     const outcome = await first
     expect(outcome.kind).toBe('input')
     if (outcome.kind !== 'input') return
-    expect(outcome.pending.text).toContain('rm -rf build')
-    expect(await answerPending(remote, 'ses_1', outcome.pending, 'deny not that folder')).toBe('denied: not that folder')
-    expect(remote.replies).toEqual([{ requestID: 'per_1', decision: 'reject', message: 'not that folder' }])
-    const second = awaitOutcome(remote, 'ses_1', id, { settleMs: 10 })
+    expect(outcome.pending.text).toBe('a permission prompt: bash rm -rf build')
+    expect(remote.replies).toEqual([])
+    // Following again with the reported prompt skipped waits for the remote, while the prompt is still open.
+    const second = awaitOutcome(remote, 'ses_1', id, { settleMs: 10, skip: new Set([outcome.pending.id]) })
     await tick()
-    remote.finish('ses_1', 'did something else')
-    expect(await second).toEqual({ kind: 'done', text: 'did something else' })
+    remote.permissions = []
+    remote.finish('ses_1', 'did it after the user allowed it')
+    expect(await second).toEqual({ kind: 'done', text: 'did it after the user allowed it' })
   })
 
-  it('maps allow and always', async () => {
+  it('describes a question by its title and fields', async () => {
     const remote = new FakeRemote()
-    remote.permissions.push({ id: 'p1', action: 'edit', resources: ['a'] }, { id: 'p2', action: 'edit', resources: ['b'] })
-    expect(await answerPending(remote, 's', { kind: 'permission', id: 'p1', text: '' }, 'allow')).toBe('allowed once')
-    expect(await answerPending(remote, 's', { kind: 'permission', id: 'p2', text: '' }, 'Always')).toBe('allowed always')
-    expect(remote.replies.map((r) => r.decision)).toEqual(['once', 'always'])
+    const id = newMessageID()
+    await promptOnce(remote, 'ses_1', id, 'task')
+    remote.session.form.list = async () => [{ id: 'frm_1', title: 'Which database?', fields: [{ key: 'db', label: 'Database' }] }]
+    expect(await awaitOutcome(remote, 'ses_1', id, { settleMs: 10 })).toEqual({
+      kind: 'input',
+      pending: { kind: 'question', id: 'frm_1', text: 'a question: Which database? (Database)' },
+    })
   })
 
   it('reports a failed turn', async () => {
@@ -243,5 +248,43 @@ describe('the turn end marker', () => {
     remote.messages.push({ id: newMessageID(), type: 'idle', outcome: 'succeeded' })
     remote.active.delete('ses_1')
     expect(await awaitOutcome(remote, 'ses_1', id, { settleMs: 10 })).toEqual({ kind: 'done', text: '(the sandbox agent stopped without a reply)' })
+  })
+})
+
+describe('lastAnswer', () => {
+  it('is the newest assistant text, also after the user continued in the session', async () => {
+    const remote = new FakeRemote()
+    await promptOnce(remote, 'ses_1', newMessageID(), 'task')
+    remote.finish('ses_1', 'first answer')
+    await promptOnce(remote, 'ses_1', newMessageID(), 'and now this')
+    remote.finish('ses_1', 'second answer')
+    expect(await lastAnswer(remote, 'ses_1')).toBe('second answer')
+  })
+})
+
+describe('pairToken', () => {
+  it('turns a one-time pairing code into a session token, with the server password only on the first call', async () => {
+    const seen: { path: string; auth: string; accept: string }[] = []
+    const server = createServer((req, res) => {
+      const path = new URL(req.url ?? '/', 'http://x').pathname
+      seen.push({ path: `${req.method} ${path}`, auth: req.headers.authorization ?? '', accept: req.headers.accept ?? '' })
+      res.setHeader('content-type', 'application/json')
+      if (path === '/api/pair') res.end(JSON.stringify({ code: 'abc', expires_in: 300 }))
+      else if (path === '/auth/connect/abc') res.end(JSON.stringify({ token: 'tok_1' }))
+      else {
+        res.statusCode = 404
+        res.end('{}')
+      }
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const address = server.address()
+    const port = typeof address === 'object' && address !== null ? address.port : 0
+    try {
+      expect(await pairToken(`http://127.0.0.1:${port}`, 'pw')).toBe('tok_1')
+      expect(seen[0]).toEqual({ path: 'POST /api/pair', auth: `Basic ${Buffer.from('opencode:pw').toString('base64')}`, accept: expect.any(String) })
+      expect(seen[1]).toMatchObject({ path: 'GET /auth/connect/abc', auth: '', accept: 'application/json' })
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
   })
 })

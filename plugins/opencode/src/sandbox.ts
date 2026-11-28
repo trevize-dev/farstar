@@ -30,6 +30,8 @@ import {
   SCRIPT_EXIT_NO_DOWNLOAD,
   adoptScript,
   bundleOutScript,
+  changesScript,
+  changesSummary,
   collectScript,
   ensureToolsScript,
   findOpencodeScript,
@@ -492,4 +494,9 @@ export async function bringBack(
   } finally {
     await rm(scratch, { recursive: true, force: true })
   }
+}
+
+/** What the sandbox changed since the repository arrived, as a short summary. Reads only. */
+export async function changes(sandbox: Sandbox, dir: string, signal?: AbortSignal): Promise<string> {
+  return changesSummary(await script(sandbox, changesScript, [dir], signal))
 }

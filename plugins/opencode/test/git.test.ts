@@ -12,6 +12,8 @@ import {
 } from '../src/git.ts'
 import {
   bundleOutScript,
+  changesScript,
+  changesSummary,
   collectScript,
   importScript,
   keyValueLines,
@@ -115,6 +117,13 @@ describe('round trip through the sandbox scripts', () => {
     await gitIn(sandbox, 'add', 'feature.txt')
     await gitIn(sandbox, 'commit', '-q', '-m', 'add feature')
     await writeFile(join(sandbox, 'later.txt'), 'later\n')
+    // What farstar_result reports, read without touching the sandbox's index.
+    const sandboxStatus = await gitIn(sandbox, 'status', '--porcelain')
+    const summary = changesSummary(await sh(sandbox, changesScript, [sandbox]))
+    expect(summary).toContain('1 new commit(s).')
+    // The user's own uncommitted work that was sent (README.md, new.txt) is not the sandbox's change.
+    expect(summary).toMatch(/^1 new commit\(s\)\.\nChanged files \(against what was sent\):\nfeature\.txt \| 1 \+\nlater\.txt +\| 1 \+\n2 files changed, 2 insertions/)
+    expect(await gitIn(sandbox, 'status', '--porcelain')).toBe(sandboxStatus)
     const kv = keyValueLines(
       await sh(sandbox, collectScript, [
         sandbox,

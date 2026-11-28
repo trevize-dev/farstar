@@ -24,10 +24,10 @@
     },
     "plugins/opencode": {
       "name": "opencode-farstar",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
-        "@opencode/client": "2.4.1",
-        "@opencode/plugin": "2.4.1",
+        "@opencode/client": "~2.4.1",
+        "@opencode/plugin": "~2.4.1",
         "farstar": "workspace:^",
       },
       "devDependencies": {

@@ -12,6 +12,7 @@ export type ProblemCode =
   | 'no_commits'
   | 'windows'
   | 'login_unsupported'
+  | 'login_expired'
   | 'provider_unsupported'
   | 'no_credential'
   | 'consent_needed'
@@ -19,6 +20,7 @@ export type ProblemCode =
   | 'no_image'
   | 'sandbox'
   | 'not_found'
+  | 'stopped'
   | 'other'
 
 /** A failure with the sentence to show the user. */

@@ -20,6 +20,16 @@ export const OPENCODE_SHA256: { readonly [asset: string]: string } = {
 
 export const OPENCODE_RELEASE_URL =
   'https://github.com/anomalyco/opencode/releases/download'
+/**
+ * Hosts a sandbox must reach to download the release archive itself: GitHub and where it redirects release assets.
+ * The archive is checked against OPENCODE_SHA256, so the hosts are trusted for nothing. Without them the archive is
+ * uploaded from the user's computer, which takes minutes instead of seconds.
+ */
+export const OPENCODE_RELEASE_HOSTS: readonly string[] = [
+  'github.com',
+  'release-assets.githubusercontent.com',
+  'objects.githubusercontent.com',
+]
 
 /** opencode's own default port, and the CLI's. */
 export const OPENCODE_PORT = 4096
@@ -213,4 +223,46 @@ export function opencodeAsset(arch: string, musl: boolean): string | undefined {
         : undefined
   if (name === undefined) return undefined
   return `opencode-linux-${name}${musl ? '-musl' : ''}.tar.gz`
+}
+
+/**
+ * $1 directory. What the sandbox changed since the repository arrived, without touching its index or working tree:
+ * commits on top of the base, and `git diff --stat` of the whole working tree (untracked files included, through a
+ * private copy of the index) against what was sent: the base commit plus the user's uncommitted work
+ * (`refs/farstar/wip`).
+ */
+export const changesScript = `
+cd "$1" || exit 1
+base=$(git rev-parse -q --verify '${SANDBOX_REF_BASE}^{commit}') || { echo "commits=?"; exit 0; }
+sent=$(git rev-parse -q --verify '${SANDBOX_REF_WIP}^{commit}' 2>/dev/null || echo "$base")
+echo "commits=$(git rev-list --count "$base..HEAD" 2>/dev/null || echo 0)"
+tmp=$(mktemp "\${TMPDIR:-/tmp}/farstar-index.XXXXXX") || exit 1
+trap 'rm -f "$tmp"' EXIT
+cp "$(git rev-parse --git-path index)" "$tmp" 2>/dev/null || :
+echo "--stat--"
+GIT_INDEX_FILE="$tmp" git add -A >/dev/null 2>&1
+GIT_INDEX_FILE="$tmp" git -c core.quotepath=off diff --cached --stat=100 "$sent" 2>/dev/null | tail -n 41
+`
+
+/** Parses the output of changesScript into one short summary for the user and the agent. */
+export function changesSummary(text: string): string {
+  const stat: string[] = []
+  const untracked: string[] = []
+  let commits = ''
+  let section: 'head' | 'stat' | 'untracked' = 'head'
+  for (const raw of text.split('\n')) {
+    const line = raw.replace(/\s+$/, '')
+    if (line === '--stat--') section = 'stat'
+    else if (line === '--untracked--') section = 'untracked'
+    else if (section === 'head' && line.startsWith('commits=')) commits = line.slice('commits='.length)
+    else if (section === 'stat' && line.trim()) stat.push(line.trim())
+    else if (section === 'untracked' && line.trim()) untracked.push(line.trim())
+  }
+  if (commits === '?') return 'The sandbox checkout has no Farstar base ref, so its changes cannot be listed.'
+  const parts: string[] = []
+  const n = Number.parseInt(commits, 10) || 0
+  if (n > 0) parts.push(`${n} new commit(s).`)
+  if (stat.length > 0) parts.push(`Changed files (against what was sent):\n${stat.join('\n')}`)
+  if (untracked.length > 0) parts.push(`New untracked files:\n${untracked.join('\n')}`)
+  return parts.length > 0 ? parts.join('\n') : 'No changes in the sandbox checkout.'
 }

@@ -566,3 +566,73 @@ public ports under `farstar.run`, the limits and operator commands.
       project resource has no setting for it
 - [ ] An empty hand-made Neon project named `farstar` is left over from
       before the deploy; delete it, then give the managed one that name
+
+## opencode plugin 0.2.0
+
+0.2.0 replaced the bridge model, the `cloud` subagent and child-session
+prompts with real remote sessions (see [opencode-plugin.md](opencode-plugin.md));
+the 0.1.0 items above about the bridge, the child session, compaction,
+`/farstar-runs` and the TUI consent dialog no longer apply. Ran on 2026-11-28
+against `farstar local` (Docker) and isolated `opencode serve` 2.4.1 and
+2.4.2, without a model and without Desktop. Still to check for real:
+
+- [ ] OpenCode Desktop 2.4.2: the checklist at the end of
+      [opencode-plugin.md](opencode-plugin.md#checking-it-in-opencode-desktop-242)
+- [ ] Desktop: what the host does when `connect()` resolves false for "New
+      Farstar sandbox" after the sandbox was made (the new entry's tab should
+      open; no error for the "New" entry)
+- [ ] Desktop: what the host does when `reconnect()` rejects for a stopped
+      sandbox (the entry should turn `stopped`, not loop or stay `failed`)
+- [ ] Desktop: the entry's `cover` (state and reason) renders in a routed tab
+- [ ] Desktop: a 2.4.1 sandbox server is not shown as "incompatible" by Desktop
+      2.4.2
+- [ ] Desktop: the consent and "Start a Farstar sandbox?" dialogs, and a
+      notification click opening the remote session
+- [ ] A real model turn in a remote session opened from Desktop, with a key
+      stored as secret `opencode-anthropic` (and OpenAI, OpenRouter)
+- [ ] The local agent (a real model) choosing `farstar_delegate` by itself;
+      the tool's progress lines in the TUI and Desktop
+- [ ] A remote permission prompt during a delegated task: the tool result says
+      the agent waits; the user answers in the remote session; the later
+      report arrives in the local session
+- [ ] A delegated task longer than `wait_minutes`: "still running", then the
+      report and notification when it finishes
+- [ ] The opencode permission prompt for `farstar_share_api_key` in the TUI and
+      in Desktop: its wording, "always" remembered
+- [ ] The TUI: `/farstar open NAME`'s command in a second terminal opens the
+      remote session interactively (only its `api` form was run)
+- [ ] Idle stop for real: after `autoStopMinutes` with Desktop connected, the
+      sandbox stops (Desktop's open event stream does not keep it awake), the
+      entry turns stopped, and picking it resumes
+- [ ] On boat: the mirrored path, opencode install, and resume after an idle
+      stop, as in the 0.1.0 items above
+
+## opencode plugin 0.3.0: ChatGPT subscription and model choice
+
+Ran on 2026-11-28 without a real subscription and without any request to
+OpenAI's hosts: an isolated opencode 2.4.1 (Linux, Docker) behind the real
+`internal/egress` proxy code in a harness whose dialer sent every upstream to
+a scripted fake of the Codex API; and `farstar local` (Docker) with an
+isolated macOS opencode 2.4.1 running the plugin with a made-up ChatGPT
+login, sending no prompt. Still to check for real:
+
+- [ ] A real ChatGPT "Codex browser" login: a remote turn answers through
+      `chatgpt.com`, and the egress audit shows `opencode-openai-subscription`
+      swapped
+- [ ] The same with "Sign in with ChatGPT" (`chatgpt-token-sharing`, host
+      `api.openai.com`)
+- [ ] The real access token's lifetime, and what the real API answers for an
+      expired token (the fake answered 401 with an "expired" message)
+- [ ] A rotation by opencode's own refresh reaching a running sandbox within
+      a minute, on Farstar Cloud (separate egress process: plus 5 s cache)
+- [ ] The expired-login sentence after the machine slept past the expiry,
+      in the delegate result, the local session and the remote session
+- [ ] Desktop: the model list (`dialogs.select`), the subscription consent
+      dialog, and the confirmation naming the model and the subscription
+- [ ] A delegated task (`farstar_delegate` with and without `model`) and
+      `/farstar --model … <task>` on the subscription end to end (only the
+      refusals and argument parsing were run)
+- [ ] Desktop: the open session's model is used when its picker shows one
+      the session has not sent with yet (`composer.model()`)
+- [ ] OpenAI's terms for using a ChatGPT plan from a cloud sandbox
+

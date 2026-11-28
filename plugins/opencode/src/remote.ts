@@ -1,10 +1,15 @@
 import { OpenCode, type OpenCodeClient } from '@opencode/client'
-// Talking to the sandbox's opencode server: idempotent prompts and waiting for the outcome of a turn. Built to survive
-// what the bridge sees in practice: opencode retrying a "model call" after a dropped stream, the plugin restarting,
-// and an event stream that drops. A prompt carries a message ID chosen once per local turn, so sending it again never
-// makes a second user message on the remote (opencode 2.4.1 dedupes prompts by ID; checked against a real server).
+// Talking to the sandbox's opencode server: an idempotent task prompt, waiting for the outcome of the remote agent's
+// work, and pairing tokens for the apps that open the remote session. Built to survive a retried tool call, a plugin
+// restart and an event stream that drops. The task prompt carries a message ID chosen once per run and recorded
+// before it is sent, so sending it again never makes a second user message on the remote (opencode 2.4.1 dedupes
+// prompts by ID; checked against a real server).
+//
+// Prompts the remote agent raises (permissions, questions) are never answered from here: the user answers them in
+// the remote session itself, opened in OpenCode Desktop or a second terminal.
 import { randomBytes } from 'node:crypto'
 
+import type { Json } from './providers.ts'
 import { OPENCODE_USER } from './scripts.ts'
 
 export function remoteClient(url: string, password: string): OpenCodeClient {
@@ -60,14 +65,12 @@ export type Outcome =
   | { readonly kind: 'failed'; readonly text: string }
   | { readonly kind: 'input'; readonly pending: Pending }
 
-export type Pending =
-  | { readonly kind: 'permission'; readonly id: string; readonly text: string }
-  | {
-      readonly kind: 'form'
-      readonly id: string
-      readonly text: string
-      readonly field: string
-    }
+/** What the remote agent waits for: a permission prompt or a question, described in one line. */
+export interface Pending {
+  readonly kind: 'permission' | 'question'
+  readonly id: string
+  readonly text: string
+}
 
 /** A message as the turn logic reads it; opencode's SessionMessageInfo fits. */
 export interface RemoteMessage {
@@ -88,8 +91,6 @@ export interface RemoteApi {
     interrupt(input: { readonly sessionID: string }): Promise<unknown>
     readonly form: {
       list(input: { readonly sessionID: string }): Promise<ReadonlyArray<{ readonly id: string; readonly title: string; readonly fields: unknown }>>
-      reply(input: { readonly sessionID: string; readonly formID: string; readonly answer: { readonly [key: string]: string } }): Promise<void>
-      cancel(input: { readonly sessionID: string; readonly formID: string; readonly message?: string }): Promise<void>
     }
   }
   readonly message: {
@@ -99,7 +100,6 @@ export interface RemoteApi {
     list(input: { readonly sessionID: string }): Promise<
       ReadonlyArray<{ readonly id: string; readonly action: string; readonly resources: ReadonlyArray<string>; readonly message?: string }>
     >
-    reply(input: { readonly sessionID: string; readonly requestID: string; readonly decision: 'once' | 'always' | 'reject'; readonly message?: string }): Promise<void>
   }
   readonly event: {
     subscribe(options: { readonly types: ReadonlyArray<RemoteEventType>; readonly signal: AbortSignal }): AsyncIterable<{ readonly type: string }>
@@ -206,50 +206,28 @@ function describePermission(request: {
   resources: readonly string[]
   message?: string
 }): string {
-  const what =
-    request.message ||
-    `${request.action} ${request.resources.join(', ')}`.trim()
-  return (
-    `The sandbox agent asks for permission: ${what}\n\n` +
-    'Reply "allow" (this once), "always", or "deny" (you can add a reason after "deny"). Anything else you type is sent back as a refusal with your words.'
-  )
+  const what = request.message || `${request.action} ${request.resources.join(', ')}`.trim()
+  return `a permission prompt: ${what}`
 }
 
-function describeForm(form: { id: string; title: string; fields: unknown }): {
-  text: string
-  field: string
-} {
-  const fields = Array.isArray(form.fields)
-    ? form.fields.map(record).filter((f) => f !== undefined)
-    : []
-  const lines = fields.map(
-    (f) =>
-      `- ${text(f.label) || text(f.title) || text(f.key) || text(f.id)}${text(f.description) ? `: ${text(f.description)}` : ''}`,
-  )
-  const single =
-    fields.length === 1 ? text(fields[0]?.key) || text(fields[0]?.id) : ''
-  return {
-    text: `The sandbox agent asks: ${form.title}\n${lines.join('\n')}\n\nReply here with your answer.`,
-    field: single,
-  }
+function describeForm(form: { title: string; fields: unknown }): string {
+  const fields = Array.isArray(form.fields) ? form.fields.map(record).filter((f) => f !== undefined) : []
+  const labels = fields.map((f) => text(f.label) || text(f.title) || text(f.key) || text(f.id)).filter(Boolean)
+  return `a question: ${form.title}${labels.length > 0 ? ` (${labels.join(', ')})` : ''}`
 }
 
-async function pendingNow(
+/** The first prompt the remote agent waits on that is not in `skip`. */
+export async function pendingNow(
   remote: RemoteApi,
   sessionID: string,
+  skip: ReadonlySet<string> = new Set(),
 ): Promise<Pending | undefined> {
-  const permissions = await remote.permission
-    .list({ sessionID })
-    .catch(() => [])
-  const first = permissions[0]
-  if (first)
-    return { kind: 'permission', id: first.id, text: describePermission(first) }
+  const permissions = await remote.permission.list({ sessionID }).catch(() => [])
+  const permission = permissions.find((p) => !skip.has(p.id))
+  if (permission) return { kind: 'permission', id: permission.id, text: describePermission(permission) }
   const forms = await remote.session.form.list({ sessionID }).catch(() => [])
-  const form = forms[0]
-  if (form) {
-    const d = describeForm(form)
-    return { kind: 'form', id: form.id, text: d.text, field: d.field }
-  }
+  const form = forms.find((f) => !skip.has(f.id))
+  if (form) return { kind: 'question', id: form.id, text: describeForm(form) }
   return undefined
 }
 
@@ -262,8 +240,9 @@ async function isActive(
 }
 
 /**
- * Waits until the remote turn that `after` started finishes, fails, or needs input. Safe to call again for the same
- * turn (after a retry, a dropped stream or a restart): it looks at the remote's state before following events.
+ * Waits until the remote work that prompt `after` started finishes, fails, or needs input. Safe to call again for the
+ * same prompt (after a retry, a dropped stream or a restart): it looks at the remote's state before following events.
+ * Prompts listed in `skip` were already reported and do not count as needing input again.
  */
 export async function awaitOutcome(
   remote: RemoteApi,
@@ -274,10 +253,12 @@ export async function awaitOutcome(
     emit?: (line: string) => void
     log?: (...parts: unknown[]) => void
     settleMs?: number
+    skip?: ReadonlySet<string>
   },
 ): Promise<Outcome> {
+  const skip = options.skip ?? new Set<string>()
   const settled = async (): Promise<Outcome | undefined> => {
-    const pending = await pendingNow(remote, sessionID)
+    const pending = await pendingNow(remote, sessionID, skip)
     if (pending) return { kind: 'input', pending }
     if (await isActive(remote, sessionID)) return undefined
     const reply = await replyAfter(remote, sessionID, after)
@@ -324,7 +305,7 @@ export async function awaitOutcome(
             break
           case 'permission.asked':
           case 'form.created': {
-            const pending = await pendingNow(remote, sessionID)
+            const pending = await pendingNow(remote, sessionID, skip)
             if (pending) return { kind: 'input', pending }
             break
           }
@@ -371,55 +352,157 @@ export async function awaitOutcome(
   }
 }
 
-/** Answers a pending permission or form from the text the user typed in the local child session. */
-export async function answerPending(
-  remote: RemoteApi,
-  sessionID: string,
-  pending: Pending,
-  reply: string,
-): Promise<string> {
-  const trimmed = reply.trim()
-  if (pending.kind === 'permission') {
-    const word = trimmed.split(/\s+/)[0]?.toLowerCase() ?? ''
-    if (['allow', 'yes', 'y', 'ok', 'once'].includes(word)) {
-      await remote.permission.reply({
-        sessionID,
-        requestID: pending.id,
-        decision: 'once',
-      })
-      return 'allowed once'
-    }
-    if (word === 'always') {
-      await remote.permission.reply({
-        sessionID,
-        requestID: pending.id,
-        decision: 'always',
-      })
-      return 'allowed always'
-    }
-    const reason = ['deny', 'no', 'n', 'reject'].includes(word)
-      ? trimmed.slice(word.length).trim()
-      : trimmed
-    await remote.permission.reply({
-      sessionID,
-      requestID: pending.id,
-      decision: 'reject',
-      ...(reason ? { message: reason } : {}),
-    })
-    return reason ? `denied: ${reason}` : 'denied'
+/** The newest assistant answer in the session, whoever prompted it (the user may have continued in the session). */
+export async function lastAnswer(remote: RemoteApi, sessionID: string): Promise<string> {
+  const page = await remote.message.list({ sessionID, order: 'desc', limit: 50 })
+  for (const message of page.data) {
+    if (message.type !== 'assistant') continue
+    const body = (message.content ?? [])
+      .flatMap((part) => (part.type === 'text' && part.text ? [part.text] : []))
+      .join('\n')
+      .trim()
+    if (body) return body
   }
-  if (pending.field) {
-    await remote.session.form.reply({
-      sessionID,
-      formID: pending.id,
-      answer: { [pending.field]: trimmed },
-    })
-    return 'answered'
+  return ''
+}
+
+/**
+ * A session token for the remote server, from a one-time pairing code (`POST /api/pair`, then
+ * `GET /auth/connect/<code>` asking for JSON). It works as the HTTP basic password with user `opencode`, for 30 days,
+ * and is what the apps get instead of the server's own password.
+ */
+export async function pairToken(url: string, password: string, signal?: AbortSignal): Promise<string> {
+  const auth = `Basic ${Buffer.from(`${OPENCODE_USER}:${password}`).toString('base64')}`
+  const timeout = AbortSignal.timeout(15_000)
+  const both = signal ? AbortSignal.any([signal, timeout]) : timeout
+  const pair = await fetch(`${url}/api/pair`, { method: 'POST', headers: { authorization: auth }, signal: both })
+  if (!pair.ok) throw new Error(`the sandbox's opencode refused a pairing code (HTTP ${pair.status})`)
+  const code = text(record(await pair.json())?.code)
+  if (!code) throw new Error("the sandbox's opencode returned no pairing code")
+  const connect = await fetch(`${url}/auth/connect/${encodeURIComponent(code)}`, { headers: { accept: 'application/json' }, signal: both })
+  if (!connect.ok) throw new Error(`the sandbox's opencode refused its own pairing code (HTTP ${connect.status})`)
+  const token = text(record(await connect.json())?.token)
+  if (!token) throw new Error("the sandbox's opencode returned no session token")
+  return token
+}
+
+/**
+ * The ChatGPT login the sandbox's opencode gets: the login method, the placeholder of the Farstar secret that holds
+ * the access token (the egress proxy swaps the token in), and the login's non-secret metadata (the account ID).
+ */
+export interface RemoteLogin {
+  readonly methodID: string
+  /** The host opencode sends this login's requests to. */
+  readonly host: string
+  readonly access: string
+  readonly metadata: { [key: string]: Json }
+}
+
+/** The label of the login the plugin makes on the sandbox's opencode. */
+export const REMOTE_LOGIN_LABEL = 'ChatGPT subscription via Farstar'
+
+/** The part of the opencode client that manages logins (OpenCodeClient fits). */
+export interface RemoteCredentialApi {
+  readonly credential: {
+    list(): Promise<
+      ReadonlyArray<{
+        readonly id: string
+        readonly integrationID: string
+        readonly label: string
+        readonly active: boolean
+        readonly value: unknown
+      }>
+    >
+    create(input: {
+      readonly integrationID: string
+      readonly label: string
+      readonly value: {
+        readonly type: 'oauth'
+        readonly methodID: string
+        readonly refresh: string
+        readonly access: string
+        readonly expires: number
+        readonly metadata: { [key: string]: Json }
+      }
+      readonly activate: boolean
+    }): Promise<{ readonly id: string }>
+    activate(input: { readonly credentialID: string }): Promise<unknown>
   }
-  await remote.session.form.cancel({
-    sessionID,
-    formID: pending.id,
-    message: `Answered in chat: ${trimmed}`,
+  readonly provider: {
+    list(input: { readonly location: { readonly directory: string } }): Promise<{
+      readonly data: ReadonlyArray<{ readonly id: string; readonly settings?: unknown }>
+    }>
+  }
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+/**
+ * Makes the sandbox's opencode signed in to OpenAI with `login`, as the active OpenAI login. The login holds no
+ * refresh token, and `expires` is 0, which opencode 2.4.1 reads as "never expires", so the sandbox never tries to
+ * refresh it (read in the 2.4.1 bundle: a login is refreshed only when `expires !== 0 && expires <= now + 5 min`).
+ * The local opencode keeps the real login fresh and the plugin replaces the token behind the placeholder.
+ */
+export async function ensureRemoteLogin(
+  remote: RemoteCredentialApi,
+  login: RemoteLogin,
+): Promise<'present' | 'activated' | 'created'> {
+  const all = await remote.credential.list()
+  const mine = all.find((entry) => {
+    if (entry.integrationID !== 'openai') return false
+    const value = record(entry.value)
+    return (
+      value !== undefined &&
+      value.type === 'oauth' &&
+      value.methodID === login.methodID &&
+      value.access === login.access &&
+      value.refresh === '' &&
+      value.expires === 0 &&
+      sameJson(value.metadata ?? {}, login.metadata)
+    )
   })
-  return 'answered in chat'
+  if (mine?.active) return 'present'
+  if (mine) {
+    await remote.credential.activate({ credentialID: mine.id })
+    return 'activated'
+  }
+  await remote.credential.create({
+    integrationID: 'openai',
+    label: REMOTE_LOGIN_LABEL,
+    value: {
+      type: 'oauth',
+      methodID: login.methodID,
+      refresh: '',
+      access: login.access,
+      expires: 0,
+      metadata: login.metadata,
+    },
+    activate: true,
+  })
+  return 'created'
+}
+
+/**
+ * Waits until the sandbox's opencode serves OpenAI through the login (its OpenAI provider points at `host`). opencode
+ * reloads its providers a moment after a login is created; a task sent before that would go to the API-key endpoint
+ * and be refused by the egress proxy.
+ */
+export async function waitRemoteLogin(
+  remote: RemoteCredentialApi,
+  directory: string,
+  host: string,
+  options: { timeoutMs?: number; intervalMs?: number; signal?: AbortSignal } = {},
+): Promise<boolean> {
+  const deadline = Date.now() + (options.timeoutMs ?? 20_000)
+  for (;;) {
+    options.signal?.throwIfAborted()
+    const listed = await remote.provider.list({ location: { directory } }).catch(() => undefined)
+    const openai = listed?.data.find((p) => p.id === 'openai')
+    const baseURL = record(openai?.settings)?.baseURL
+    if (typeof baseURL === 'string' && URL.canParse(baseURL) && new URL(baseURL).hostname === host) return true
+    if (Date.now() > deadline) return false
+    await new Promise((resolve) => setTimeout(resolve, options.intervalMs ?? 250))
+  }
 }
