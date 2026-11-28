@@ -29,7 +29,8 @@
   "scripts": {
     "build:gui": "vite build",
     "typecheck": "tsc -p .",
-    "test": "vitest run"
+    "test": "vitest run",
+    "prepublishOnly": "bun run build:gui"
   },
   "description": "Run opencode tasks in Farstar cloud sandboxes, from inside opencode.",
   "license": "Apache-2.0"

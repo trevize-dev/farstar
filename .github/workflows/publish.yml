@@ -3,7 +3,8 @@
 #
 # A package is published when the version in its package.json is not on npm
 # yet. To release, bump the version in a commit to main; nothing else. A push
-# that bumps no version publishes nothing. Run it by hand (workflow_dispatch)
+# that bumps no version publishes nothing. By hand, in the package directory:
+# `bun publish --access public`. Run it by hand (workflow_dispatch)
 # to check what would happen without publishing.
 #
 # Needs one repository secret, NPM_TOKEN: a granular npm access token that
@@ -16,7 +17,6 @@ on:
     paths:
       - sdk/typescript/**
       - plugins/opencode/**
-      - scripts/npm-publish.mjs
       - .github/workflows/publish.yml
   workflow_dispatch:
     inputs:
@@ -68,13 +68,17 @@ jobs:
           bun run build:gui
 
       # The token is given to the publish steps only, after every check
-      # passed and after all dependencies were installed.
+      # passed and after all dependencies were installed. `bun publish`
+      # builds the package, writes real versions over `workspace:` ranges,
+      # and exits cleanly when the version is already on npm.
       - name: Publish the SDK
-        run: node scripts/npm-publish.mjs sdk/typescript $DRY_RUN
+        working-directory: sdk/typescript
+        run: bun publish --access public --tolerate-republish $DRY_RUN
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish the plugin
-        run: node scripts/npm-publish.mjs plugins/opencode $DRY_RUN
+        working-directory: plugins/opencode
+        run: bun publish --access public --tolerate-republish $DRY_RUN
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
