@@ -550,3 +550,19 @@ providers were all denied by policy.
 - [ ] A subscription (OAuth) Anthropic or OpenAI login in opencode: the task
       answers that it is not supported and names the API-key alternative
 - [ ] Windows: the plugin refuses with its message
+
+First production deploy on 2026-11-28 (Alchemy stage `prod`: Fly `iad`, one
+Machine per role, Neon, Cloudflare DNS; commit c1132c4 plus the registry
+fix in `infra/src/image.ts`). Worked for real against boat with the owner's
+account: sign-in at `https://api.farstar.sh`, the conformance probe including
+the agent connecting through `relay.farstar.sh` (2.4 s), create in 5 s, exec,
+a secret through `egress.farstar.sh` (200), a non-allowed host refused, stop
+and start (the agent is reinstalled), delete. Not yet run on production: a
+session from the opencode plugin, a real model turn through the secret
+proxy, a token refresh after an hour, snapshots and environments on boat,
+public ports under `farstar.run`, the limits and operator commands.
+
+- [ ] The Alchemy-created Neon project runs at a fixed 1 compute unit; the
+      project resource has no setting for it
+- [ ] An empty hand-made Neon project named `farstar` is left over from
+      before the deploy; delete it, then give the managed one that name

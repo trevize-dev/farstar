@@ -53,8 +53,10 @@ const VERSION = process.env.FARSTAR_VERSION?.trim() || 'dev'
  */
 export const serverImage = Effect.fn(function* (id: string, app: Fly.App) {
   const image = yield* Docker.Image(`${id}Image`, {
-    // Fly's registry has one repository per App, named after the App.
-    name: app.appName,
+    // Fly's registry has one repository per App, named after the App. The
+    // name carries the registry host: without it the push goes to Docker
+    // Hub and is denied.
+    name: Output.map(app.appName, (name) => `${FLY_REGISTRY}/${name}`),
     tag: 'server',
     build: {
       context: REPO_ROOT,
