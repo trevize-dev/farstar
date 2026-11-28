@@ -1,7 +1,6 @@
 {
   "name": "opencode-farstar",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
@@ -16,7 +15,7 @@
   "dependencies": {
     "@opencode/client": "2.4.1",
     "@opencode/plugin": "2.4.1",
-    "farstar": "file:../../sdk/typescript"
+    "farstar": "workspace:^"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",

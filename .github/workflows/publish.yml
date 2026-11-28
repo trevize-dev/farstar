@@ -49,7 +49,7 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org
 
-      # The SDK first: the plugin depends on it.
+      # One Bun workspace holds the SDK and the plugin.
       - name: Install the workspace
         run: bun install --frozen-lockfile
 
@@ -63,7 +63,6 @@ jobs:
       - name: Check the plugin
         working-directory: plugins/opencode
         run: |
-          bun install --frozen-lockfile
           bun run typecheck
           bun run test
           bun run build:gui

@@ -4,5 +4,9 @@
   "license": "Apache-2.0",
   "author": "Eelco Wiersma",
   "type": "module",
-  "workspaces": ["sdk/typescript", "infra"]
+  "workspaces": [
+    "sdk/typescript",
+    "infra",
+    "plugins/opencode"
+  ]
 }
