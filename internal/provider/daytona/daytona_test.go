@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -154,6 +155,8 @@ func TestCreateValidation(t *testing.T) {
 		{"latest tag", provider.Spec{Image: "debian:latest"}, provider.KindInvalid},
 		{"dockerfile injection", provider.Spec{Image: "debian:12\nRUN x"}, provider.KindInvalid},
 		{"negative cpu", provider.Spec{CPU: -1}, provider.KindInvalid},
+		{"NaN cpu", provider.Spec{Image: "debian:12", CPU: math.NaN()}, provider.KindInvalid},
+		{"infinite cpu", provider.Spec{Image: "debian:12", CPU: math.Inf(1)}, provider.KindInvalid},
 	}
 	for _, tc := range cases {
 		_, err := d.Create(context.Background(), tc.spec)
@@ -162,8 +165,19 @@ func TestCreateValidation(t *testing.T) {
 	if f.creates() != 0 {
 		t.Errorf("invalid specs reached the API %d times", f.creates())
 	}
-	if err := validateImage("ghcr.io/acme/img@sha256:abc"); err != nil {
-		t.Errorf("digest reference rejected: %v", err)
+	digest := "sha256:" + strings.Repeat("ab", 32)
+	for _, ok := range []string{"ghcr.io/acme/img@" + digest, "debian:12", "localhost:5000/team/app:v1.2_3", "debian:12@" + digest} {
+		if err := validateImage(ok); err != nil {
+			t.Errorf("validateImage(%q): %v", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		"debian:12\\", "debian:12\\\nRUN x", "--platform=linux/amd64 debian:12", "-x:1",
+		"x@y", "debian@sha256:abc", "debian:12 AS base", "Debian:12", "debian:-12",
+	} {
+		if err := validateImage(bad); err == nil {
+			t.Errorf("validateImage(%q) accepted it", bad)
+		}
 	}
 }
 

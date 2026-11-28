@@ -47,8 +47,14 @@ func localServe(ctx context.Context) error {
 		Log:    log,
 		Run: func(ctx context.Context, env map[string]string) error {
 			// Settings that would contradict the generated ones.
-			for _, k := range []string{"FARSTAR_VERIFY_KEY", "FARSTAR_RELAY_PEER_DNS", "FARSTAR_PREVIEW_DOMAIN", "FARSTAR_CLICKHOUSE_URL"} {
+			for _, k := range []string{"FARSTAR_VERIFY_KEY", "FARSTAR_RELAY_PEER_DNS", "FARSTAR_PREVIEW_DOMAIN"} {
 				_ = os.Unsetenv(k)
+			}
+			// Local mode talks to services on this machine and its
+			// network, such as a self-hosted Daytona: allow provider
+			// addresses there unless the operator said otherwise.
+			if _, set := env["FARSTAR_PROVIDER_ALLOW_PRIVATE"]; !set && os.Getenv("FARSTAR_PROVIDER_ALLOW_PRIVATE") == "" {
+				env["FARSTAR_PROVIDER_ALLOW_PRIVATE"] = "true"
 			}
 			for k, v := range env {
 				if err := os.Setenv(k, v); err != nil {

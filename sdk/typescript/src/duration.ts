@@ -26,7 +26,7 @@ export function durationSeconds(value: Duration): number {
     return value;
   }
   const text = value.trim().toLowerCase();
-  if (/^\d+(?:\.\d+)?$/.test(text)) return Number(text);
+  if (/^\d+(?:\.\d+)?$/.test(text)) return finite(Number(text), value);
   let total = 0;
   let end = 0;
   part.lastIndex = 0;
@@ -39,7 +39,15 @@ export function durationSeconds(value: Duration): number {
   if (end === 0 || end !== text.length) {
     throw new FarstarError("invalid_argument", `Invalid duration: "${value}". Use seconds or a string like "30m", "1h30m" or "90s".`);
   }
-  return total;
+  return finite(total, value);
+}
+
+/** Refuses a parsed duration that overflowed to Infinity, such as a 400-digit string. */
+function finite(seconds: number, value: string): number {
+  if (!Number.isFinite(seconds)) {
+    throw new FarstarError("invalid_argument", `Invalid duration: "${value}". The number is too large.`);
+  }
+  return seconds;
 }
 
 /** The shape of a google.protobuf.Duration. */
@@ -48,10 +56,22 @@ export interface ProtoDuration {
   nanos: number;
 }
 
+/** The largest google.protobuf.Duration: about 10,000 years. */
+const MAX_PROTO_SECONDS = 315_576_000_000;
+
 export function toProtoDuration(value: Duration): ProtoDuration {
   const total = durationSeconds(value);
-  const seconds = Math.floor(total);
-  return { seconds: BigInt(seconds), nanos: Math.round((total - seconds) * 1e9) };
+  if (!Number.isFinite(total) || total > MAX_PROTO_SECONDS) {
+    throw new FarstarError("invalid_argument", `Invalid duration: ${String(value)}. It is longer than 10,000 years.`);
+  }
+  let seconds = Math.floor(total);
+  let nanos = Math.round((total - seconds) * 1e9);
+  // Rounding can reach a whole second (0.9999999999 s); nanos must stay below 1e9.
+  if (nanos >= 1e9) {
+    seconds += 1;
+    nanos -= 1e9;
+  }
+  return { seconds: BigInt(seconds), nanos };
 }
 
 export function fromProtoDuration(value: ProtoDuration | undefined): number | undefined {

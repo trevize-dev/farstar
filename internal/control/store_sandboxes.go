@@ -102,8 +102,16 @@ type grantInsert struct {
 // and the sandbox that owns the key is returned with inserted=false; this
 // also holds when two calls race, because the unique index makes the loser
 // wait for the winner's commit.
-func (st *store) insertSandbox(ctx context.Context, sb sandboxRow, grant *grantInsert) (row sandboxRow, inserted bool, err error) {
+//
+// check, when set, runs first in the same transaction (the per-tenant limit
+// check, see sandboxCheck); its error is returned as it is.
+func (st *store) insertSandbox(ctx context.Context, sb sandboxRow, grant *grantInsert, check func(ctx context.Context, tx pgx.Tx, tenant string) error) (row sandboxRow, inserted bool, err error) {
 	err = st.tx(ctx, func(tx pgx.Tx) error {
+		if check != nil {
+			if err := check(ctx, tx, sb.TenantID); err != nil {
+				return err
+			}
+		}
 		row, err = scanSandbox(tx.QueryRow(ctx, insertSandboxSQL+`
 			ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 			RETURNING `+sandboxCols, insertSandboxArgs(&sb)...))
@@ -372,6 +380,18 @@ func (st *store) deleteSandbox(ctx context.Context, tenant, id string, visibleOn
 	return row, err
 }
 
+// expireSandbox deletes a sandbox that is past its expiry. It reports false
+// when the sandbox was already deleted (by another replica, say) or failed.
+func (st *store) expireSandbox(ctx context.Context, tenant, id string, grace time.Duration) (bool, error) {
+	_, applied, err := st.transition(ctx, tenant, id, func(tx pgx.Tx, sb *sandboxRow) (bool, error) {
+		if sb.State == stateDeleted || sb.State == stateFailed || sb.ExpiresAt == nil {
+			return false, nil
+		}
+		return true, deleteLocked(ctx, tx, sb, grace)
+	})
+	return applied, err
+}
+
 // retireIfUnassigned deletes a pooled sandbox unless it was claimed meanwhile.
 func (st *store) retireIfUnassigned(ctx context.Context, tenant, id string, grace time.Duration) (sandboxRow, bool, error) {
 	return st.transition(ctx, tenant, id, func(tx pgx.Tx, sb *sandboxRow) (bool, error) {
@@ -415,17 +435,27 @@ func (st *store) restartSandbox(ctx context.Context, tenant, id string, tokenExp
 	})
 }
 
-// acquireLease takes the per-sandbox operation lease used by stop, start and
-// snapshot. The lease expires on its own if the holder dies.
-func (st *store) acquireLease(ctx context.Context, tenant, id string, d time.Duration) (bool, error) {
+// acquireLease takes the per-sandbox operation lease used by stop, start,
+// snapshot and the agent restart of token renewal. The lease expires on its
+// own if the holder dies. It returns the holder token releaseLease needs, or
+// "" when another holder has the lease.
+func (st *store) acquireLease(ctx context.Context, tenant, id string, d time.Duration) (string, error) {
+	holder := randomText(24)
 	tag, err := st.db.Exec(ctx, `
-		UPDATE sandboxes SET lease_until = now() + make_interval(secs => $3)
-		WHERE tenant_id = $1 AND id = $2 AND (lease_until IS NULL OR lease_until < now())`, tenant, id, d.Seconds())
-	return tag.RowsAffected() == 1, err
+		UPDATE sandboxes SET lease_until = now() + make_interval(secs => $3), lease_token = $4
+		WHERE tenant_id = $1 AND id = $2 AND (lease_until IS NULL OR lease_until < now())`, tenant, id, d.Seconds(), holder)
+	if err != nil || tag.RowsAffected() != 1 {
+		return "", err
+	}
+	return holder, nil
 }
 
-func (st *store) releaseLease(ctx context.Context, tenant, id string) error {
-	_, err := st.db.Exec(ctx, `UPDATE sandboxes SET lease_until = NULL WHERE tenant_id = $1 AND id = $2`, tenant, id)
+// releaseLease gives the lease up, but only while holder still has it: a
+// holder that outlived its lease must not end the next holder's.
+func (st *store) releaseLease(ctx context.Context, tenant, id, holder string) error {
+	_, err := st.db.Exec(ctx, `
+		UPDATE sandboxes SET lease_until = NULL, lease_token = NULL
+		WHERE tenant_id = $1 AND id = $2 AND lease_token = $3`, tenant, id, holder)
 	return err
 }
 
@@ -475,7 +505,7 @@ func collectPools(rows pgx.Rows, err error) ([]poolRow, error) {
 func retireUnassigned(ctx context.Context, tx pgx.Tx, tenant, poolID string, grace time.Duration) ([]sandboxRow, error) {
 	rows, err := collectSandboxes(tx.Query(ctx, `
 		SELECT `+sandboxCols+` FROM sandboxes
-		WHERE tenant_id = $1 AND pool_id = $2 AND unassigned AND state IN ('pending', 'provisioning', 'running')
+		WHERE tenant_id = $1 AND pool_id = $2 AND unassigned AND state IN ('pending', 'provisioning', 'running', 'stopped')
 		FOR UPDATE`, tenant, poolID))
 	if err != nil {
 		return nil, err
@@ -488,8 +518,31 @@ func retireUnassigned(ctx context.Context, tx pgx.Tx, tenant, poolID string, gra
 	return rows, nil
 }
 
+// trimUnassigned retires the unclaimed sandboxes of a pool beyond size. Ready
+// sandboxes are kept before ones still warming up, older before newer, and a
+// sandbox reserved by a claim in progress is left to that claim.
+func trimUnassigned(ctx context.Context, tx pgx.Tx, tenant, poolID string, size int32, grace time.Duration) ([]sandboxRow, error) {
+	rows, err := collectSandboxes(tx.Query(ctx, `
+		SELECT `+sandboxCols+` FROM sandboxes
+		WHERE tenant_id = $1 AND pool_id = $2 AND unassigned AND state IN ('pending', 'provisioning', 'running', 'stopped')
+		  AND (reserved_until IS NULL OR reserved_until < now())
+		ORDER BY (state = 'running') DESC, created_at, id
+		OFFSET $3
+		FOR UPDATE`, tenant, poolID, size))
+	if err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		if err := deleteLocked(ctx, tx, &rows[i], grace); err != nil {
+			return nil, err
+		}
+	}
+	return rows, nil
+}
+
 // putPool creates or replaces a pool. When the sandbox spec changed, the
-// sandboxes warmed for the old spec are retired and returned.
+// sandboxes warmed for the old spec are retired; when the size shrank, the
+// sandboxes beyond it are. Both are returned.
 func (st *store) putPool(ctx context.Context, p poolRow, grace time.Duration) (row poolRow, retired []sandboxRow, err error) {
 	err = st.tx(ctx, func(tx pgx.Tx) error {
 		old, err := scanPool(tx.QueryRow(ctx, `SELECT `+poolCols+` FROM pools WHERE tenant_id = $1 AND name = $2 FOR UPDATE`, p.TenantID, p.Name))
@@ -511,6 +564,11 @@ func (st *store) putPool(ctx context.Context, p poolRow, grace time.Duration) (r
 			    max_age_seconds = EXCLUDED.max_age_seconds, next_refill_at = NULL, updated_at = now()
 			RETURNING `+poolCols,
 			p.ID, p.TenantID, p.Name, p.ConnectionID, p.Image, p.CPU, p.MemoryMB, p.DiskGB, p.GPU, p.Region, p.Size, p.MaxAgeSeconds))
+		if err != nil {
+			return err
+		}
+		trimmed, err := trimUnassigned(ctx, tx, row.TenantID, row.ID, row.Size, grace)
+		retired = append(retired, trimmed...)
 		return err
 	})
 	return row, retired, err
@@ -563,33 +621,47 @@ func (st *store) deletePool(ctx context.Context, tenant, name string, grace time
 	return retired, err
 }
 
-// claimPooled atomically hands out one ready sandbox of a pool, or returns
-// errNotFound when none is ready. SKIP LOCKED makes concurrent claims take
-// different sandboxes instead of queueing on the same one. A taken
-// idempotency key surfaces as a unique violation and claims nothing.
-func (st *store) claimPooled(ctx context.Context, tenant, poolID string, key *string, labels map[string]string, lifetime time.Duration) (sandboxRow, error) {
+// poolReservation is how long a create may check a reserved pool sandbox
+// before other claims may take it again.
+const poolReservation = time.Minute
+
+// reservePooled sets one ready sandbox of a pool aside for a create that
+// still has to check it, or returns errNotFound when none is ready. The
+// sandbox stays unassigned, so the tenant does not see it and it carries no
+// idempotency key yet; other claims skip it until the reservation lapses.
+// SKIP LOCKED makes concurrent claims take different sandboxes instead of
+// queueing on the same one.
+func (st *store) reservePooled(ctx context.Context, tenant, poolID string) (sandboxRow, error) {
+	return scanSandbox(st.db.QueryRow(ctx, `
+		UPDATE sandboxes SET reserved_until = now() + make_interval(secs => $3)
+		WHERE id = (
+		    SELECT id FROM sandboxes
+		    WHERE tenant_id = $1 AND pool_id = $2 AND unassigned AND state = 'running'
+		      AND (reserved_until IS NULL OR reserved_until < now())
+		    ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+		RETURNING `+sandboxCols, tenant, poolID, poolReservation.Seconds()))
+}
+
+// claimReserved hands a reserved pool sandbox to the caller. It returns
+// errNotFound when the sandbox was retired, failed or claimed meanwhile, and
+// a unique violation, claiming nothing, when the idempotency key is taken.
+func (st *store) claimReserved(ctx context.Context, tenant, id string, key *string, labels map[string]string, lifetime time.Duration) (sandboxRow, error) {
 	if labels == nil {
 		labels = map[string]string{}
 	}
 	return scanSandbox(st.db.QueryRow(ctx, `
 		UPDATE sandboxes
-		SET unassigned = false, claimed_at = now(), idempotency_key = $3, labels = $4, lifetime_seconds = $5::bigint,
+		SET unassigned = false, reserved_until = NULL, claimed_at = now(), idempotency_key = $3, labels = $4,
+		    lifetime_seconds = $5::bigint,
 		    expires_at = CASE WHEN $5::bigint > 0 THEN now() + make_interval(secs => $5::bigint) END,
 		    updated_at = now()
-		WHERE id = (
-		    SELECT id FROM sandboxes
-		    WHERE tenant_id = $1 AND pool_id = $2 AND unassigned AND state = 'running'
-		    ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
-		RETURNING `+sandboxCols, tenant, poolID, key, labels, int64(lifetime.Seconds())))
+		WHERE tenant_id = $1 AND id = $2 AND unassigned AND state = 'running'
+		RETURNING `+sandboxCols, tenant, id, key, labels, int64(lifetime.Seconds())))
 }
 
-// unclaimPooled undoes claimPooled for a sandbox that turned out to be
-// unusable.
-func (st *store) unclaimPooled(ctx context.Context, tenant, id string) error {
-	_, err := st.db.Exec(ctx, `
-		UPDATE sandboxes
-		SET unassigned = true, claimed_at = NULL, idempotency_key = NULL, labels = '{}', lifetime_seconds = 0, expires_at = NULL
-		WHERE tenant_id = $1 AND id = $2 AND pool_name <> ''`, tenant, id)
+// releaseReserved returns a reserved pool sandbox to the pool unused.
+func (st *store) releaseReserved(ctx context.Context, tenant, id string) error {
+	_, err := st.db.Exec(ctx, `UPDATE sandboxes SET reserved_until = NULL WHERE tenant_id = $1 AND id = $2 AND unassigned`, tenant, id)
 	return err
 }
 
@@ -603,12 +675,17 @@ func (st *store) setPoolBackoff(ctx context.Context, tenant, poolID string, d ti
 // burst per pool, and returns them with their pool. The pool row lock plus
 // the inserted rows are the reservation: another replica planning at the same
 // time skips the locked pool, and afterwards counts the new rows.
-func (st *store) planRefills(ctx context.Context, burst int) (planned []sandboxRow, pools map[string]poolRow, err error) {
+//
+// room, when set, returns how many sandboxes the tenant may still get
+// (-1: no limit); it runs in the same transaction. Pools of suspended
+// tenants and of tenants being deleted are not refilled.
+func (st *store) planRefills(ctx context.Context, burst int, room func(ctx context.Context, tx pgx.Tx, tenant string) (int, error)) (planned []sandboxRow, pools map[string]poolRow, err error) {
 	pools = map[string]poolRow{}
 	err = st.tx(ctx, func(tx pgx.Tx) error {
 		due, err := collectPools(tx.Query(ctx, `
 			SELECT `+poolCols+` FROM pools
 			WHERE size > 0 AND (next_refill_at IS NULL OR next_refill_at <= now())
+			  AND tenant_id NOT IN (SELECT id FROM tenants WHERE suspended_at IS NOT NULL OR deletion_requested_at IS NOT NULL)
 			ORDER BY id FOR UPDATE SKIP LOCKED`))
 		if err != nil {
 			return err
@@ -622,6 +699,15 @@ func (st *store) planRefills(ctx context.Context, burst int) (planned []sandboxR
 				return err
 			}
 			need := min(int(p.Size)-have, burst)
+			if room != nil && need > 0 {
+				left, err := room(ctx, tx, p.TenantID)
+				if err != nil {
+					return err
+				}
+				if left >= 0 {
+					need = min(need, left)
+				}
+			}
 			for range max(need, 0) {
 				sb := sandboxRow{
 					ID: newID("sbx"), TenantID: p.TenantID, Image: p.Image, Region: p.Region,
@@ -667,33 +753,38 @@ func (st *store) stuckSandboxes(ctx context.Context, olderThan time.Duration, li
 func (st *store) staleUnassigned(ctx context.Context, limit int) ([]sandboxRow, error) {
 	return collectSandboxes(st.db.Query(ctx, `
 		SELECT `+prefixed("s", sandboxCols)+` FROM sandboxes s LEFT JOIN pools p ON p.id = s.pool_id
-		WHERE s.unassigned AND s.state = 'running'
-		  AND (p.id IS NULL OR s.ready_at < now() - make_interval(secs => p.max_age_seconds))
+		WHERE s.unassigned AND s.state IN ('running', 'stopped')
+		  AND (p.id IS NULL OR s.state = 'stopped' OR s.ready_at < now() - make_interval(secs => p.max_age_seconds))
 		ORDER BY s.created_at LIMIT $1`, limit))
 }
 
 // claimLivenessBatch hands out RUNNING sandboxes that have not been compared
 // with their provider for a while, and stamps them so no other replica checks
-// the same ones.
+// the same ones. A sandbox under an operation lease is left out: a stop,
+// start or snapshot may change its provider state for a while (docker commit
+// pauses the container).
 func (st *store) claimLivenessBatch(ctx context.Context, every time.Duration, limit int) ([]sandboxRow, error) {
 	return collectSandboxes(st.db.Query(ctx, `
 		UPDATE sandboxes SET checked_at = now()
 		WHERE id IN (
 		    SELECT id FROM sandboxes
 		    WHERE state = 'running' AND (checked_at IS NULL OR checked_at < now() - make_interval(secs => $1))
+		      AND (lease_until IS NULL OR lease_until < now())
 		    ORDER BY checked_at NULLS FIRST LIMIT $2 FOR UPDATE SKIP LOCKED)
 		RETURNING `+sandboxCols, every.Seconds(), limit))
 }
 
 // claimTokenRenewals hands out RUNNING sandboxes whose agent token expires
 // within renewBefore (or is of unknown age) and can still be extended, and
-// stamps them so they are not picked again, by any replica, for retryEvery.
+// that have not expired themselves (the reaper deletes those), and stamps
+// them so they are not picked again, by any replica, for retryEvery.
 func (st *store) claimTokenRenewals(ctx context.Context, renewBefore, retryEvery time.Duration, limit int) ([]sandboxRow, error) {
 	return collectSandboxes(st.db.Query(ctx, `
 		UPDATE sandboxes SET token_renew_attempt_at = now()
 		WHERE id IN (
 		    SELECT id FROM sandboxes
 		    WHERE state = 'running'
+		      AND (expires_at IS NULL OR expires_at > now())
 		      AND (agent_token_expires_at IS NULL OR agent_token_expires_at < now() + make_interval(secs => $1))
 		      AND (expires_at IS NULL OR agent_token_expires_at IS NULL OR agent_token_expires_at < expires_at)
 		      AND (token_renew_attempt_at IS NULL OR token_renew_attempt_at < now() - make_interval(secs => $2))

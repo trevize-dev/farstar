@@ -6,8 +6,10 @@ export type {
   CreateSandboxOptions,
   FarstarOptions,
   GetUsageOptions,
+  ListPublicPortsOptions,
   ListSandboxesOptions,
   Pools,
+  PublicPorts,
   PutPoolOptions,
   PutSecretOptions,
   PutVaultStoreOptions,
@@ -35,6 +37,8 @@ export type {
   UpdateSessionOptions,
 } from "./sessions.js";
 export type { CreateTokenOptions, PreviewUrlOptions, WaitUntilRunningOptions } from "./sandbox.js";
+export { SandboxActivity, SandboxProcesses } from "./agent.js";
+export type { AgentActivity, ProcessActivityProbe, ProcessSpec, ProcessStatus } from "./agent.js";
 export { SandboxFiles } from "./files.js";
 export type { FileEntry, FileRequestOptions, WriteFileOptions } from "./files.js";
 export { Terminal } from "./terminal.js";
@@ -65,6 +69,7 @@ export type {
   PreviewScheme,
   ProbeStep,
   Provider,
+  PublicPort,
   Resources,
   SandboxInfo,
   SandboxState,

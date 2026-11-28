@@ -77,7 +77,7 @@ Contract for implementers (the Postgres-backed resolver comes with the control p
 
 - Return `ErrNoGrant` when the sandbox has no grant, or it was revoked or has expired. The proxy answers `403`.
 - Any other error means "could not tell". The proxy fails closed: `503`, nothing is forwarded.
-- `Resolve` runs for every CONNECT and again for every request inside an open tunnel. That is how revocation reaches kept-alive connections. Make it cheap, or wrap it in `NewCachedResolver`; the cache TTL is then the revocation delay.
+- `Resolve` runs for every CONNECT and again for every request inside an open tunnel. That is how revocation reaches kept-alive connections. Make it cheap, or wrap it in `NewCachedResolver`; the cache TTL is then the revocation delay. The cache makes one lookup for concurrent misses of a sandbox, and `Forget` is never undone by a lookup that was already running.
 - The proxy validates every grant (`Grant.Validate`) and refuses to use an invalid one.
 - Return the same `*Authority` for the same CA across calls to keep its leaf cache warm. `NewCachedResolver` does this for you.
 
@@ -87,7 +87,7 @@ Contract for implementers (the Postgres-backed resolver comes with the control p
 
 Each grant has its own CA, made with `GenerateCA(grant.Hosts(), validity)`: ECDSA P-256, path length 0, and **critical X.509 name constraints** limited to the grant's hosts. The sandbox trusts the CA certificate; the key stays with the control plane and the proxy.
 
-- The proxy only issues a leaf for the CONNECT target, and only when the target is on the allowlist and inside the CA's constraints.
+- The proxy only issues a leaf for the CONNECT target, and only when the target is on the allowlist and inside the CA's constraints. A leaf never outlives its CA, and an expired CA signs nothing: the sandbox's TLS handshake then fails.
 - `ParseAuthority` refuses a CA without critical name constraints.
 - If the CA key leaks, a verifier that enforces name constraints still rejects certificates for other hosts. Go, OpenSSL and the browsers enforce them; do not assume every TLS library does.
 - Adding a host to a grant means issuing a new CA (or creating the CA for a superset of hosts up front). An allowed host outside the CA's constraints gets `502 host_outside_ca_constraints`.
@@ -97,17 +97,20 @@ Each grant has its own CA, made with `GenerateCA(grant.Hosts(), validity)`: ECDS
 1. **Authenticate** (`407` on failure) and **resolve the grant** (`403` without one).
 2. **Route.**
    - `CONNECT host:443` for an allowed host: accepted. Any other host, any other port, and any IP literal: `403 host_not_allowed`. The proxy never tunnels bytes it does not terminate, so it is not an open proxy for allowed hosts either.
+   - The CONNECT host must be a concrete DNS name: a wildcard (`*.example.com`), a name in brackets, empty labels or other characters are refused with `400`, so no wildcard certificate is ever signed.
+   - A sandbox has at most `MaxTunnelsPerSandbox` tunnels open at once (256 by default); more are refused with `429 too_many_tunnels`.
    - Plain HTTP (`GET http://…`): never forwarded. `502 plain_http_not_forwarded` for an allowed host, `403` otherwise. Secrets only travel over TLS.
 3. **Terminate TLS** with a leaf for the CONNECT host, signed by the grant CA. The SNI must match the CONNECT target. HTTP/1.1 and HTTP/2 are offered inside the tunnel.
 4. **Per request in the tunnel:**
-   - the token must not have expired and the grant must still allow the host, else `502` and the connection is closed;
-   - `Host` must equal the CONNECT target (`421`);
+   - the token must not have expired and the grant must still allow the host, else `502` and the connection is closed (HTTP/1.1 with `Connection: close`; an HTTP/2 tunnel is closed right after the answer);
+   - `Host` must equal the CONNECT target (`421 misdirected_request`);
+   - headers the proxy does not forward (`Proxy-Authorization`, `Keep-Alive`, and those named in `Connection`) are dropped first, so nothing is swapped into them;
    - a placeholder in the URL query is refused (`502 placeholder_in_query`): queries end up in logs;
    - every `fst_ph_…` in a header must be a placeholder of this grant whose secret is meant for this host. Unknown ones, and known ones on the wrong host, are refused before anything is sent;
    - placeholders are replaced. Without a header rule: a substring replace in every header value, and inside a decoded `Authorization: Basic` credential (which covers `https://user:<placeholder>@host` URLs, since clients turn those into Basic). With a `HeaderRule`: only in that one header, in that one form (`bearer`, `basic` or `raw`), refused anywhere else;
    - `Accept-Encoding` is narrowed to `gzip`, `deflate`, `identity`, and `Range` is removed, so the response can be scrubbed as a whole;
    - only WebSocket upgrades are allowed;
-   - the request goes upstream with normal certificate verification, through a dialer that refuses loopback, private, link-local and other non-public addresses, including names that resolve to them.
+   - the request goes upstream with normal certificate verification, through a dialer that refuses loopback, private, link-local and other non-public addresses, including names that resolve to them and zoned IPv6 addresses. The dial, lookup included, gets 15 seconds and tries at most four addresses; the upstream's response headers must arrive within `UpstreamResponseTimeout` (10 minutes by default). Streaming bodies are not limited.
 5. **Response.** Real values of all the grant's secrets, current and retired, are replaced by their placeholders in header names and values, bodies (streaming; gzip and deflate are decoded first), trailers and `1xx` responses. Values that contain or overlap one another are replaced as one span, so no part of a longer value survives, also across read boundaries. A content coding the proxy cannot decode, and a `206`, fail closed with `502`.
 6. **Audit.** One `Record` per proxy request and one per request in a tunnel: sandbox, tenant, grant, host, port, method, path without the query, status, the **names** of the secrets sent and their version labels, an error code, duration. Never values, placeholders, tokens, queries or bodies. Implement `Auditor` to store them; the default writes `slog` lines.
 

@@ -2,6 +2,7 @@ package daytona
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -11,30 +12,65 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"time"
 
 	"farstar.sh/farstar/internal/provider"
 )
 
-// rememberToolbox caches the toolbox base URL from a sandbox DTO. The toolbox
-// API lives at {toolboxProxyUrl}/{sandboxId}.
-func (d *Driver) rememberToolbox(sb *sandbox) {
+// rememberToolbox caches the toolbox base URL from a sandbox DTO and returns
+// it, or "" when the DTO has none or it is not acceptable. The toolbox API
+// lives at {toolboxProxyUrl}/{sandboxId}.
+func (d *Driver) rememberToolbox(sb *sandbox) string {
 	if sb.ID == "" || sb.ToolboxProxyURL == "" {
-		return
+		return ""
 	}
-	d.toolbox.Store(sb.ID, strings.TrimRight(sb.ToolboxProxyURL, "/")+"/"+url.PathEscape(sb.ID))
+	if err := d.checkToolboxURL(sb.ToolboxProxyURL); err != nil {
+		return ""
+	}
+	base := strings.TrimRight(sb.ToolboxProxyURL, "/") + "/" + url.PathEscape(sb.ID)
+	d.toolbox.Store(sb.ID, base)
+	return base
+}
+
+// checkToolboxURL vets a toolbox proxy URL from the control API before the
+// API key is sent to it: an absolute https URL (http only when the control
+// API itself is plain http, as in a local setup) with a host and nothing in
+// it that could carry or redirect the credentials.
+func (d *Driver) checkToolboxURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("toolbox URL is not a URL: %w", err)
+	}
+	api, _ := url.Parse(d.apiURL)
+	switch {
+	case u.Scheme != "https" && !(u.Scheme == "http" && api != nil && api.Scheme == "http"):
+		return fmt.Errorf("toolbox URL scheme %q is not https", u.Scheme)
+	case u.Host == "" || u.Hostname() == "":
+		return errors.New("toolbox URL has no host")
+	case u.User != nil:
+		return errors.New("toolbox URL carries user info")
+	case u.RawQuery != "" || u.Fragment != "" || u.Opaque != "":
+		return errors.New("toolbox URL carries a query or fragment")
+	}
+	return nil
 }
 
 // toolboxURL returns the toolbox base URL for a sandbox.
 func (d *Driver) toolboxURL(ctx context.Context, id string) (string, error) {
-	if v, ok := d.toolbox.Load(id); ok {
-		return v.(string), nil
+	if base, ok := d.toolbox.Load(id); ok {
+		return base, nil
 	}
 	sb, err := d.getRaw(ctx, id)
 	if err != nil {
 		return "", err
 	}
-	if v, ok := d.toolbox.Load(sb.ID); ok {
-		return v.(string), nil
+	if sb.ToolboxProxyURL != "" {
+		if err := d.checkToolboxURL(sb.ToolboxProxyURL); err != nil {
+			return "", fmt.Errorf("Daytona returned an unusable toolbox URL for sandbox %s: %w", sb.ID, err)
+		}
+		if base := d.rememberToolbox(sb); base != "" {
+			return base, nil
+		}
 	}
 	// Older control planes leave toolboxProxyUrl out of the sandbox DTO.
 	var out struct {
@@ -51,10 +87,11 @@ func (d *Driver) toolboxURL(ctx context.Context, id string) (string, error) {
 	if out.URL == "" {
 		return "", fmt.Errorf("Daytona returned no toolbox URL for sandbox %s", sb.ID)
 	}
+	if err := d.checkToolboxURL(out.URL); err != nil {
+		return "", fmt.Errorf("Daytona returned an unusable toolbox URL for sandbox %s: %w", sb.ID, err)
+	}
 	sb.ToolboxProxyURL = out.URL
-	d.rememberToolbox(sb)
-	v, _ := d.toolbox.Load(sb.ID)
-	return v.(string), nil
+	return d.rememberToolbox(sb), nil
 }
 
 // shellQuote quotes s for a POSIX shell.
@@ -95,6 +132,10 @@ func validEnvName(name string) bool {
 func sessionCommand(cmd []string, env map[string]string) (string, error) {
 	if len(cmd) == 0 || cmd[0] == "" {
 		return "", fmt.Errorf("empty command")
+	}
+	if strings.HasPrefix(cmd[0], "-") {
+		// exec would read it as an option, and dash's exec has no "--".
+		return "", fmt.Errorf("command %q starts with '-'", cmd[0])
 	}
 	var b strings.Builder
 	names := make([]string, 0, len(env))
@@ -148,7 +189,7 @@ func (d *Driver) Exec(ctx context.Context, id string, cmd []string, opts provide
 	if err != nil {
 		return provider.ExecResult{}, errf(op, provider.KindInvalid, "%v", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, d.execTimeout)
+	ctx, cancel := withDefaultTimeout(ctx, d.execTimeout)
 	defer cancel()
 
 	base, err := d.toolboxURL(ctx, id)
@@ -188,7 +229,7 @@ func (d *Driver) Exec(ctx context.Context, id string, cmd []string, opts provide
 			"suppressInputEcho": true,
 		},
 		out:     &res,
-		timeout: d.execTimeout,
+		timeout: untilDeadline(ctx),
 	})
 	if err != nil {
 		return provider.ExecResult{}, wrap(op, err)
@@ -221,18 +262,39 @@ func (d *Driver) deleteSession(base, session string) {
 	})
 }
 
+// untilDeadline is the time left on ctx, for a call that should run as long
+// as its caller allows. ctx always has a deadline here.
+func untilDeadline(ctx context.Context) time.Duration {
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return 0 // the per-call default
+	}
+	if left := time.Until(dl); left > 0 {
+		return left
+	}
+	return time.Nanosecond
+}
+
 // WriteFile writes data to the absolute path p, creating parent directories
 // and replacing an existing file. A non-zero mode sets the permission bits.
 // data is streamed, not buffered.
+//
+// A mode that keeps the file from being read by group or others (0600,
+// 0700, 0640) is never exposed under the toolbox's default mode: the file is
+// uploaded into a fresh 0700 directory next to p, given its mode there, and
+// then moved into place.
 func (d *Driver) WriteFile(ctx context.Context, id, p string, data io.Reader, mode fs.FileMode) error {
 	const op = "write_file"
-	if !path.IsAbs(p) || strings.ContainsRune(p, 0) {
-		return errf(op, provider.KindInvalid, "path %q must be absolute", p)
+	if !path.IsAbs(p) || hasControl(p) {
+		return errf(op, provider.KindInvalid, "path %q must be absolute, without control characters", p)
 	}
 	if strings.HasSuffix(p, "/") {
 		return errf(op, provider.KindInvalid, "path %q is a directory", p)
 	}
-	ctx, cancel := context.WithTimeout(ctx, d.uploadTimeout)
+	if data == nil {
+		data = strings.NewReader("") // no data is an empty file
+	}
+	ctx, cancel := withDefaultTimeout(ctx, d.uploadTimeout)
 	defer cancel()
 
 	base, err := d.toolboxURL(ctx, id)
@@ -240,11 +302,73 @@ func (d *Driver) WriteFile(ctx context.Context, id, p string, data io.Reader, mo
 		return wrap(op, err)
 	}
 
-	// Stream a multipart body: the toolbox takes the file in a "file" part.
+	perm := mode.Perm()
+	target := p
+	var stage string
+	if perm != 0 && perm&0o044 != 0o044 {
+		stage = path.Join(path.Dir(p), ".farstar-write-"+randomHex(8))
+		err := d.do(ctx, request{
+			method: http.MethodPost,
+			url:    base + "/files/folder",
+			query:  url.Values{"path": {stage}, "mode": {"0700"}},
+		})
+		if err != nil {
+			return wrap(op, err)
+		}
+		defer func() {
+			if stage == "" {
+				return // moved into place
+			}
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+			defer cancel()
+			_ = d.do(cctx, request{
+				method: http.MethodDelete,
+				url:    base + "/files",
+				query:  url.Values{"path": {stage}, "recursive": {"true"}},
+			})
+		}()
+		target = stage + "/file"
+	}
+
+	if err := d.upload(ctx, base, target, data); err != nil {
+		return wrap(op, err)
+	}
+
+	if perm != 0 {
+		err = d.do(ctx, request{
+			method: http.MethodPost,
+			url:    base + "/files/permissions",
+			query:  url.Values{"path": {target}, "mode": {fmt.Sprintf("%04o", perm)}},
+		})
+		if err != nil {
+			return wrap(op, err)
+		}
+	}
+	if stage != "" {
+		err = d.do(ctx, request{
+			method: http.MethodPost,
+			url:    base + "/files/move",
+			query:  url.Values{"source": {target}, "destination": {p}},
+		})
+		if err != nil {
+			return wrap(op, err)
+		}
+		// The move is done; removing the empty directory is the deferred
+		// cleanup's job either way.
+	}
+	return nil
+}
+
+// upload streams data as a multipart body to the toolbox's upload-v2 at
+// target. It returns only after the goroutine feeding the request has
+// stopped reading data, so the caller owns data again.
+func (d *Driver) upload(ctx context.Context, base, target string, data io.Reader) error {
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
+	done := make(chan struct{})
 	go func() {
-		part, err := mw.CreateFormFile("file", path.Base(p))
+		defer close(done)
+		part, err := mw.CreateFormFile("file", path.Base(target))
 		if err == nil {
 			_, err = io.Copy(part, data)
 		}
@@ -253,29 +377,27 @@ func (d *Driver) WriteFile(ctx context.Context, id, p string, data io.Reader, mo
 		}
 		pw.CloseWithError(err)
 	}()
-	err = d.do(ctx, request{
+	err := d.do(ctx, request{
 		method:      http.MethodPost,
 		url:         base + "/files/upload-v2",
-		query:       url.Values{"path": {p}},
+		query:       url.Values{"path": {target}},
 		body:        pr,
 		contentType: mw.FormDataContentType(),
-		timeout:     d.uploadTimeout,
+		timeout:     untilDeadline(ctx),
 	})
-	// Unblock the writer goroutine if the request ended before the body did.
+	// Unblock the writer goroutine if the request ended before the body did,
+	// and wait for it to let go of data.
 	pr.CloseWithError(io.ErrClosedPipe)
-	if err != nil {
-		return wrap(op, err)
-	}
+	<-done
+	return err
+}
 
-	if perm := mode.Perm(); perm != 0 {
-		err = d.do(ctx, request{
-			method: http.MethodPost,
-			url:    base + "/files/permissions",
-			query:  url.Values{"path": {p}, "mode": {fmt.Sprintf("%04o", perm)}},
-		})
-		if err != nil {
-			return wrap(op, err)
+// hasControl reports whether s holds an ASCII control character.
+func hasControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
 		}
 	}
-	return nil
+	return false
 }

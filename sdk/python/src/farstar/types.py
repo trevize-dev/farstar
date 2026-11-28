@@ -76,6 +76,8 @@ class ConnectionHealth(str, Enum):
     HEALTHY = "healthy"
     #: Recent creates failed; skipped during placement until a trial succeeds.
     UNHEALTHY = "unhealthy"
+    #: An OAuth-backed connection lost its grant; the account must sign in again.
+    NEEDS_SIGN_IN = "needs_sign_in"
 
 
 def sandbox_state_from_json(value: JSONValue) -> SandboxState:
@@ -222,7 +224,7 @@ def sandbox_info_from_json(obj: JSONObject) -> SandboxInfo:
 class SandboxToken:
     """A signed sandbox token for the relay."""
 
-    token: str
+    token: str = field(repr=False)
     expires_at: Optional[datetime] = None
 
 
@@ -508,6 +510,32 @@ class Pool:
     max_age: Optional[timedelta] = None
 
 
+@dataclass(frozen=True)
+class PublicPort:
+    """A port published on a public hostname, reachable without a Farstar token.
+
+    ``url`` is where the port is reachable. Use it as given: it is not built
+    from ``label``, and the route behind it may change.
+    """
+
+    sandbox_id: str
+    port: int
+    #: The hostname's first label.
+    label: str = ""
+    url: str = ""
+    created_at: Optional[datetime] = None
+
+
+def public_port_from_json(obj: JSONObject) -> PublicPort:
+    return PublicPort(
+        sandbox_id=get_str(obj, "sandboxId"),
+        port=get_int(obj, "port"),
+        label=get_str(obj, "label"),
+        url=get_str(obj, "url"),
+        created_at=get_timestamp(obj, "createdAt"),
+    )
+
+
 def pool_from_json(obj: JSONObject) -> Pool:
     return Pool(
         name=get_str(obj, "name"),
@@ -582,10 +610,20 @@ class ExecEvent:
     type: str
     data: bytes = b""
     exit_code: Optional[int] = None
+    #: The text of ``data``, decoded by the stream so that a codepoint split
+    #: across two events comes out whole. None for an event made by hand.
+    decoded: Optional[str] = field(default=None, repr=False, compare=False)
 
     @property
     def text(self) -> str:
-        """``data`` decoded as UTF-8, replacing invalid bytes."""
+        """``data`` decoded as UTF-8, safe across event boundaries.
+
+        A codepoint split across two events is part of the later event's
+        text. The stream ends a cut-off codepoint with U+FFFD in an event
+        with empty ``data`` just before the exit event.
+        """
+        if self.decoded is not None:
+            return self.decoded
         return self.data.decode("utf-8", errors="replace")
 
 

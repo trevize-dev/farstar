@@ -90,6 +90,19 @@ const (
 	// CodePartialContent: the upstream answered 206, which cannot be
 	// scrubbed as a whole (502).
 	CodePartialContent = "partial_content"
+	// CodeClientGone: the sandbox stopped reading before the proxy could
+	// answer its CONNECT.
+	CodeClientGone = "client_gone"
+	// CodeTooManyTunnels: the sandbox already has the most tunnels open
+	// that the proxy allows one sandbox (429).
+	CodeTooManyTunnels = "too_many_tunnels"
+	// CodeAccountSuspended, CodeAccountDeleted and CodeTrafficLimit are the
+	// codes of the control plane's refusals (see Refusal): the sandbox's
+	// account is suspended (403) or being deleted (403), or its egress
+	// traffic allowance is used up (429).
+	CodeAccountSuspended = "account_suspended"
+	CodeAccountDeleted   = "account_deleted"
+	CodeTrafficLimit     = "traffic_limit"
 )
 
 // ErrorHeader is the response header carrying the error code of a refusal.

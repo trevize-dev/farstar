@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"net/http"
-	"net/url"
 	"strconv"
 
 	"github.com/hashicorp/yamux"
@@ -21,7 +20,7 @@ type Exposure struct {
 // connection made there to this client. It needs the ports scope. The port is
 // open in the sandbox once Expose returns; call Serve to answer connections.
 func (c *Client) Expose(ctx context.Context, sandboxPort int) (*Exposure, error) {
-	u := c.RelayURL + "/v1/sandboxes/" + url.PathEscape(c.Sandbox) + "/reverse?port=" + strconv.Itoa(sandboxPort)
+	u := c.sandboxURL() + "/reverse?port=" + strconv.Itoa(sandboxPort)
 	sess, err := tunnel.Dial(ctx, u, http.Header{"Authorization": {"Bearer " + c.Token}})
 	if err != nil {
 		return nil, err

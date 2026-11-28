@@ -14,9 +14,7 @@
 ---
 {{ include "farstar.ingress" (dict "root" . "component" "relay" "annotations" $ing.relay.annotations "hosts" $hosts) }}
 {{- end }}
-{{- if and .Values.egress.enabled $ing.egress.enabled }}
-{{- $host := required "ingress.egress.host is required when ingress.egress.enabled is true" $ing.egress.host }}
----
-{{ include "farstar.ingress" (dict "root" . "component" "egress" "annotations" $ing.egress.annotations "hosts" (list (dict "host" $host "tlsSecretName" $ing.egress.tlsSecretName))) }}
 {{- end }}
+{{- if and .Values.ingress.egress .Values.ingress.egress.enabled }}
+{{- fail "ingress.egress is no longer supported: the egress proxy is a forward proxy (HTTP CONNECT), which an HTTP Ingress cannot carry. Set egress.service.type: LoadBalancer (or route TCP to the egress Service) and point config.egressPublicUrl at it." }}
 {{- end }}

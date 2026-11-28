@@ -6,6 +6,7 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
+	"errors"
 	"io"
 	"slices"
 	"sort"
@@ -15,6 +16,24 @@ import (
 type replacement struct {
 	from []byte
 	to   []byte
+	// fail is the KMP failure function of from: fail[i] is the length of
+	// the longest proper prefix of from[:i+1] that is also its suffix.
+	fail []int
+}
+
+// failure computes the KMP failure function of v.
+func failure(v []byte) []int {
+	f := make([]int, len(v))
+	for i, k := 1, 0; i < len(v); i++ {
+		for k > 0 && v[i] != v[k] {
+			k = f[k-1]
+		}
+		if v[i] == v[k] {
+			k++
+		}
+		f[i] = k
+	}
+	return f
 }
 
 // scrubber is a streaming reader that replaces every secret value with its
@@ -51,7 +70,7 @@ func scrubValues(secrets []Secret, lower bool) []replacement {
 			return
 		}
 		seen[v] = true
-		repl = append(repl, replacement{from: []byte(v), to: []byte(ph)})
+		repl = append(repl, replacement{from: []byte(v), to: []byte(ph), fail: failure([]byte(v))})
 	}
 	for _, s := range secrets {
 		add(s.Value, s.Placeholder)
@@ -215,23 +234,27 @@ func scrubText(v string, repl []replacement) string {
 }
 
 // partialSuffix returns the length of the longest suffix of data that is a
-// proper prefix of some value.
+// proper prefix of some value. For each value it runs the KMP automaton over
+// the last len(value)-1 bytes, so the cost is linear in the value's length
+// whatever the bytes are.
 func (s *scrubber) partialSuffix(data []byte) int {
 	longest := 0
 	for _, r := range s.repl {
-		maxL := min(len(r.from)-1, len(data))
-		first := r.from[0]
-		for start := len(data) - maxL; start < len(data); start++ {
-			if data[start] != first {
-				continue
+		tail := data[len(data)-min(len(r.from)-1, len(data)):]
+		k := 0
+		for _, b := range tail {
+			for k > 0 && b != r.from[k] {
+				k = r.fail[k-1]
 			}
-			if bytes.HasPrefix(r.from, data[start:]) {
-				if l := len(data) - start; l > longest {
-					longest = l
-				}
-				break // earliest start is the longest suffix for this value
+			if b == r.from[k] {
+				k++
+			}
+			if k == len(r.from) {
+				// A whole value cannot fit in len-1 bytes; kept for safety.
+				k = r.fail[k-1]
 			}
 		}
+		longest = max(longest, k)
 	}
 	return longest
 }
@@ -254,7 +277,7 @@ func scrubBody(body io.ReadCloser, contentEncodings []string, secrets []Secret) 
 		return readCloser{newScrubber(body, secrets), body}, false, ""
 	case len(codings) == 1 && (codings[0] == "gzip" || codings[0] == "x-gzip" || codings[0] == "deflate"):
 		dec := &lazyDecoder{src: body, coding: codings[0]}
-		return readCloser{newScrubber(dec, secrets), body}, true, ""
+		return readCloser{newScrubber(dec, secrets), closers{dec, body}}, true, ""
 	default:
 		return body, false, strings.Join(codings, ", ")
 	}
@@ -280,12 +303,34 @@ type readCloser struct {
 	io.Closer
 }
 
+// closers closes each in turn and returns the last error.
+type closers []io.Closer
+
+func (cs closers) Close() error {
+	var err error
+	for _, c := range cs {
+		if e := c.Close(); e != nil {
+			err = e
+		}
+	}
+	return err
+}
+
+// maxTrailingBytes bounds what the decoder reads and discards after the end
+// of a compressed stream while it waits for the body's own end.
+const maxTrailingBytes = 64 << 10
+
+// errTrailingData fails a body with more after its compressed stream than
+// maxTrailingBytes.
+var errTrailingData = errors.New("egress: too much data after the compressed response body")
+
 // lazyDecoder builds the decompressor on the first Read, so that setting up
 // the response does not block on the first body bytes.
 type lazyDecoder struct {
 	src    io.Reader
 	coding string
 	r      io.Reader
+	in     io.Reader // what r reads from: src, or a buffered reader over it
 	err    error
 }
 
@@ -301,11 +346,12 @@ func (d *lazyDecoder) Read(p []byte) (int, error) {
 				d.err = err
 				return 0, err
 			}
-			d.r = zr
+			d.r, d.in = zr, d.src
 		default:
 			// HTTP "deflate" is zlib-wrapped, but some servers send raw
 			// DEFLATE. Peek at the zlib header to tell them apart.
 			br := bufio.NewReader(d.src)
+			d.in = br
 			head, err := br.Peek(2)
 			if err != nil && len(head) < 2 {
 				d.err = err
@@ -324,8 +370,28 @@ func (d *lazyDecoder) Read(p []byte) (int, error) {
 		}
 	}
 	n, err := d.r.Read(p)
+	if err == io.EOF {
+		// zlib and flate end at the end of their stream, which can come
+		// before the body's own end. Reading the body to its end lets the
+		// transport collect the trailer (scrubbed at EOF) and reuse the
+		// connection; anything after the stream is not part of the decoded
+		// body and is dropped.
+		if extra, derr := io.Copy(io.Discard, io.LimitReader(d.in, maxTrailingBytes+1)); derr != nil {
+			err = derr
+		} else if extra > maxTrailingBytes {
+			err = errTrailingData
+		}
+	}
 	if err != nil {
 		d.err = err
 	}
 	return n, err
+}
+
+// Close releases the decompressor.
+func (d *lazyDecoder) Close() error {
+	if c, ok := d.r.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
 }

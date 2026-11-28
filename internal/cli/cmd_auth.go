@@ -30,8 +30,13 @@ listens on its loopback (set up with the install script's --serve). It reads
 the server's API key over SSH and from then on reaches the control plane and
 the relay through an SSH tunnel that the CLI opens with your own ssh client
 and config when a command needs it. The connection is shared between
-commands and closes after 10 idle minutes. No port needs to be open but SSH.`,
-			example: "FARSTAR_API_KEY=fsk_... farstar login --api-url https://api.example.com\nfarstar login --ssh me@my-vps",
+commands and closes after 10 idle minutes. No port needs to be open but SSH.
+
+With --boat, signs in with your boat account on a control plane that has
+sign-in with boat turned on. The browser opens at the control plane, which
+sends you to boat; the CLI waits on a 127.0.0.1 port for the answer and
+saves the API key it gets. Your boat tokens stay on the control plane.`,
+			example: "FARSTAR_API_KEY=fsk_... farstar login --api-url https://api.example.com\nfarstar login --ssh me@my-vps\nfarstar login --boat --api-url https://cloud.example.com",
 			run:     runLogin,
 		},
 		{
@@ -84,6 +89,7 @@ func runLogin(ctx context.Context, a *app, c *command, args []string) error {
 	noVerify := fs.Bool("no-verify", false, "Save without calling the control plane first")
 	sshTarget := fs.String("ssh", "", "Log in to the Farstar server on `user@host` through an SSH tunnel")
 	remoteBin := fs.String("remote-farstar", "farstar", "With --ssh: the farstar `command` on the remote machine")
+	withBoat := fs.Bool("boat", false, "Sign in with your boat account in the browser instead of passing an API key")
 	pos, _, err := a.parse(c, fs, args, false)
 	if err != nil {
 		return err
@@ -91,8 +97,14 @@ func runLogin(ctx context.Context, a *app, c *command, args []string) error {
 	if err := exactArgs(c, pos, 0); err != nil {
 		return err
 	}
+	if *withBoat && *sshTarget != "" {
+		return usagef("--boat and --ssh cannot be combined")
+	}
 	if *sshTarget != "" {
 		return a.loginSSH(ctx, *sshTarget, *remoteBin, *noVerify)
+	}
+	if *withBoat {
+		return a.loginBoat(ctx, *noVerify)
 	}
 	s, err := a.resolveSettings()
 	if err != nil {
@@ -110,6 +122,9 @@ func runLogin(ctx context.Context, a *app, c *command, args []string) error {
 	}
 	if err := validateAPIURL(s.apiURL); err != nil {
 		return err
+	}
+	if plainHTTPRemote(s.apiURL) {
+		fmt.Fprintf(a.stderr, "farstar: warning: %s is plain http: the API key and sandbox tokens travel unencrypted; use https\n", s.apiURL)
 	}
 	if s.apiKey == "" {
 		if !interactive {

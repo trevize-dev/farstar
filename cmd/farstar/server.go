@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -42,10 +43,10 @@ func modes() (map[string]bool, error) {
 }
 
 // loadAddrs returns the listen address of every enabled mode.
-func loadAddrs() map[string]string {
+func loadAddrs() (map[string]string, error) {
 	enabled, err := modes()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	all := map[string]string{
 		modeControl: envOr("FARSTAR_CONTROL_ADDR", ":8080"),
@@ -56,7 +57,7 @@ func loadAddrs() map[string]string {
 	for m := range enabled {
 		out[m] = all[m]
 	}
-	return out
+	return out, nil
 }
 
 // splitAddrs splits a comma-separated list of listen addresses.
@@ -116,6 +117,29 @@ func keys(needSigning bool) (ed25519.PrivateKey, ed25519.PublicKey, error) {
 	return priv, pub, nil
 }
 
+// relayPeerKey loads FARSTAR_RELAY_PEER_KEY, the key relay replicas share to
+// sign the requests they forward to each other. It is required when
+// FARSTAR_RELAY_PEER_DNS is set.
+func relayPeerKey() ([]byte, error) {
+	s := strings.TrimSpace(os.Getenv("FARSTAR_RELAY_PEER_KEY"))
+	if s == "" {
+		if os.Getenv("FARSTAR_RELAY_PEER_DNS") != "" {
+			return nil, errors.New("FARSTAR_RELAY_PEER_KEY is required when FARSTAR_RELAY_PEER_DNS is set")
+		}
+		return nil, nil
+	}
+	k, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		if k, err = base64.RawStdEncoding.DecodeString(s); err != nil {
+			return nil, errors.New("FARSTAR_RELAY_PEER_KEY must be base64")
+		}
+	}
+	if len(k) < relay.MinPeerKeyBytes {
+		return nil, fmt.Errorf("FARSTAR_RELAY_PEER_KEY must be at least %d bytes", relay.MinPeerKeyBytes)
+	}
+	return k, nil
+}
+
 // peerResolver discovers the other relay replicas by resolving one DNS name
 // that lists them all: a Kubernetes headless Service, or "<app>.internal" on
 // Fly. It returns nil when no name is configured.
@@ -170,18 +194,57 @@ type service struct {
 	name    string
 	addr    string
 	handler http.Handler
+	// serve and shutdown, when set, replace the default http.Server built
+	// around handler: the egress proxy brings its own, with tighter limits.
+	// serve may be called for several listeners and returns nil once
+	// shutdown has run.
+	serve    func(ln net.Listener) error
+	shutdown func(ctx context.Context) error
 	// run is an optional background loop that lives as long as the server.
 	run func(ctx context.Context) error
-	// close releases resources after the listener has stopped.
+	// close releases resources after the listener has stopped and run has
+	// returned.
 	close func()
 }
+
+// closeServices releases the services in reverse order, so a service is
+// closed before the ones it was built from (egress before the control plane
+// whose database pool it shares).
+func closeServices(services []service) {
+	for i := len(services) - 1; i >= 0; i-- {
+		if services[i].close != nil {
+			services[i].close()
+		}
+	}
+}
+
+// serveFuncs returns how a service serves a listener and shuts down.
+func (svc *service) serveFuncs() (func(net.Listener) error, func(context.Context) error) {
+	if svc.serve != nil && svc.shutdown != nil {
+		return svc.serve, svc.shutdown
+	}
+	srv := &http.Server{Handler: svc.handler, ReadHeaderTimeout: 30 * time.Second}
+	return func(ln net.Listener) error {
+		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	}, srv.Shutdown
+}
+
+// shutdownTimeout bounds how long the server waits for in-flight requests and
+// tunnels when it stops.
+var shutdownTimeout = 20 * time.Second
 
 func runServer(ctx context.Context, log *slog.Logger) error {
 	enabled, err := modes()
 	if err != nil {
 		return err
 	}
-	addrs := loadAddrs()
+	addrs, err := loadAddrs()
+	if err != nil {
+		return err
+	}
 	signing, verify, err := keys(enabled[modeControl])
 	if err != nil {
 		return err
@@ -189,56 +252,96 @@ func runServer(ctx context.Context, log *slog.Logger) error {
 
 	var services []service
 	pp := &publicPorts{}
+	tp := &tenantPolicy{}
+	gs := &gates{}
+	// After every service is closed: the standalone gate flushes its last
+	// counts into the database.
+	defer gs.closeAll()
 	if enabled[modeRelay] {
-		rl := relay.New(relay.Config{
+		peerKey, err := relayPeerKey()
+		if err != nil {
+			closeServices(services)
+			return err
+		}
+		rcfg := relay.Config{
 			PublicKey:     verify,
 			PreviewDomain: os.Getenv("FARSTAR_PREVIEW_DOMAIN"),
 			Peers:         peerResolver(addrs[modeRelay], log),
+			PeerKey:       peerKey,
 			Logger:        log.With("mode", modeRelay),
 			PublicPorts:   pp,
-		})
-		bindPublicPorts(pp, rl)
+			Tenants:       tp,
+		}
+		if err := rcfg.Validate(); err != nil {
+			closeServices(services)
+			return err
+		}
+		rl := relay.New(rcfg)
+		bindPublicPorts(pp, rl, tp)
 		services = append(services, service{name: modeRelay, addr: addrs[modeRelay], handler: rl, close: rl.Close})
 	}
-	more, err := extraServices(ctx, enabled, addrs, signing, verify, log)
+	more, err := extraServices(ctx, enabled, addrs, signing, verify, log, gs)
 	if err != nil {
+		closeServices(services)
 		return err
 	}
 	services = append(services, more...)
 	if enabled[modeRelay] {
 		closePublic := bindStandalonePublicPorts(ctx, pp, log.With("mode", modeRelay))
 		defer closePublic()
+		bindStandaloneTenants(ctx, tp, gs, log.With("mode", modeRelay))
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errc := make(chan error, 8*len(services))
-	var servers []*http.Server
-	for _, svc := range services {
-		srv := &http.Server{Handler: svc.handler, ReadHeaderTimeout: 30 * time.Second}
-		servers = append(servers, srv)
+
+	// Bind every listener before serving on any, so a failed bind can
+	// release everything that was set up.
+	listeners := make([][]net.Listener, len(services))
+	for i := range services {
 		// An address may be a comma-separated list: one server listens on
 		// each, such as loopback plus the Docker bridge for local mode.
-		for _, addr := range splitAddrs(svc.addr) {
+		for _, addr := range splitAddrs(services[i].addr) {
 			ln, err := net.Listen("tcp", addr)
 			if err != nil {
-				return fmt.Errorf("%s: %w", svc.name, err)
+				for _, lns := range listeners {
+					for _, l := range lns {
+						_ = l.Close()
+					}
+				}
+				closeServices(services)
+				return fmt.Errorf("%s: %w", services[i].name, err)
 			}
+			listeners[i] = append(listeners[i], ln)
+		}
+	}
+
+	errc := make(chan error, 8*len(services))
+	var shutdowns []func(context.Context) error
+	var runs sync.WaitGroup
+	for i := range services {
+		svc := &services[i]
+		serve, shutdown := svc.serveFuncs()
+		shutdowns = append(shutdowns, shutdown)
+		for _, ln := range listeners[i] {
 			log.Info("listening", "mode", svc.name, "addr", ln.Addr().String(), "version", version)
 			go func() {
-				if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+				if err := serve(ln); err != nil {
 					errc <- fmt.Errorf("%s: %w", svc.name, err)
 				}
 			}()
 		}
 		if svc.run != nil {
-			go func() {
+			runs.Go(func() {
 				if err := svc.run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 					errc <- fmt.Errorf("%s: %w", svc.name, err)
 				}
-			}()
+			})
 		}
 	}
+
+	// The standalone gate's flush loop, when this process has one.
+	runs.Go(func() { gs.run(ctx) })
 
 	var runErr error
 	select {
@@ -247,17 +350,19 @@ func runServer(ctx context.Context, log *slog.Logger) error {
 	case runErr = <-errc:
 		cancel()
 	}
-	// Stop accepting, let in-flight requests finish, then drop tunnels so
-	// agents reconnect to another replica.
-	shutdownCtx, stop := context.WithTimeout(context.Background(), 20*time.Second)
+	// Stop accepting and let in-flight requests finish, on every listener at
+	// once so one slow service does not use up the others' time.
+	shutdownCtx, stop := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer stop()
-	for _, srv := range servers {
-		_ = srv.Shutdown(shutdownCtx)
+	var down sync.WaitGroup
+	for _, shutdown := range shutdowns {
+		down.Go(func() { _ = shutdown(shutdownCtx) })
 	}
-	for _, svc := range services {
-		if svc.close != nil {
-			svc.close()
-		}
-	}
+	down.Wait()
+	// The background loops use the database: wait for them before any
+	// service closes it. Then drop tunnels so agents reconnect elsewhere.
+	cancel()
+	runs.Wait()
+	closeServices(services)
 	return runErr
 }

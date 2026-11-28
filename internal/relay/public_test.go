@@ -148,7 +148,8 @@ func TestPublicPortPassesEverythingThrough(t *testing.T) {
 	host := labelA + "." + previewDomain
 
 	// A Farstar token is not special on a public host: it is the
-	// application's business, and so are its cookies.
+	// application's business, and so are its cookies. Only the relay's
+	// own cookies never reach it.
 	farstarTok := signFor(e.priv, sandbox, token.ScopePorts)
 	req, _ := http.NewRequest(http.MethodPost, e.srv.URL+"/api/x?a=1&farstar_token=keep", strings.NewReader("payload"))
 	req.Host = host
@@ -161,7 +162,7 @@ func TestPublicPortPassesEverythingThrough(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	want := fmt.Sprintf(`method=POST host=%s path=/api/x q=a=1&farstar_token=keep auth="Bearer %s" cookie="farstar_preview=abc; app=1" x=kept xfh=%s body=payload`, host, farstarTok, host)
+	want := fmt.Sprintf(`method=POST host=%s path=/api/x q=a=1&farstar_token=keep auth="Bearer %s" cookie="app=1" x=kept xfh=%s body=payload`, host, farstarTok, host)
 	if resp.StatusCode != 200 || string(body) != want {
 		t.Errorf("status %d\n got %s\nwant %s", resp.StatusCode, body, want)
 	}
@@ -375,10 +376,10 @@ func TestPublicPortRevocationWithoutNotice(t *testing.T) {
 func TestPublicPortAcrossReplicas(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	fp := &fakePorts{ports: map[string]relay.PublicPort{}}
-	a := httptest.NewServer(relay.New(relay.Config{PublicKey: pub, PreviewDomain: previewDomain, PublicPorts: fp}))
+	a := httptest.NewServer(relay.New(relay.Config{PublicKey: pub, PreviewDomain: previewDomain, PublicPorts: fp, PeerKey: peerKey}))
 	defer a.Close()
 	b := httptest.NewServer(relay.New(relay.Config{
-		PublicKey: pub, PreviewDomain: previewDomain, PublicPorts: fp,
+		PublicKey: pub, PreviewDomain: previewDomain, PublicPorts: fp, PeerKey: peerKey,
 		Peers: func(context.Context) []string { return []string{"http://127.0.0.1:1", a.URL} },
 	}))
 	defer b.Close()
@@ -393,13 +394,14 @@ func TestPublicPortAcrossReplicas(t *testing.T) {
 	if want := labelA + "." + previewDomain + " Bearer app"; resp.StatusCode != 200 || body != want {
 		t.Errorf("via replica B: %d %q, want %q", resp.StatusCode, body, want)
 	}
-	// The replica question needs the label; a made-up one gets nothing.
-	r2, err := http.Get(a.URL + "/v1/public-ports/" + labelB)
+	// Replicas ask each other with a signed probe; an unsigned one gets
+	// nothing.
+	r2, err := http.Get(a.URL + "/v1/relay-peers/sandboxes/" + sandbox)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r2.Body.Close()
-	if r2.StatusCode != http.StatusNotFound {
-		t.Errorf("status of an unknown label: %d", r2.StatusCode)
+	if r2.StatusCode != http.StatusForbidden {
+		t.Errorf("unsigned peer probe: %d, want 403", r2.StatusCode)
 	}
 }

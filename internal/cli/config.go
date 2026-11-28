@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -154,7 +155,38 @@ func validateAPIURL(raw string) error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return usagef("the API URL must look like https://api.example.com, got %q", raw)
 	}
+	if u.User != nil {
+		// The key goes in a header; a user and password in the URL would
+		// be sent and stored as well, and printed in errors.
+		return usagef("the API URL must not contain a user name or password; pass the key with --api-key")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return usagef("the API URL must not have a query or fragment, got %q", raw)
+	}
 	return nil
+}
+
+// plainHTTPRemote reports whether raw is a plain http:// URL to a host that
+// is not on this machine or a private network, where the API key or a
+// sandbox token would cross the internet unencrypted.
+func plainHTTPRemote(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" {
+		return false
+	}
+	return !localHost(u.Hostname())
+}
+
+// localHost reports whether host is this machine, a private or link-local
+// address, or a name that only resolves locally.
+func localHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(host, "."))
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") || h == "host.docker.internal" ||
+		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") || !strings.Contains(h, ".") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast())
 }
 
 // api is the set of control-plane clients for one API URL and key.

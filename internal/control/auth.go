@@ -27,7 +27,9 @@ func bearerToken(header string) string {
 }
 
 // authInterceptor resolves "Authorization: Bearer fsk_..." to a tenant and
-// rejects everything else with CodeUnauthenticated.
+// rejects everything else with CodeUnauthenticated. A suspended tenant, or
+// one being deleted, is refused with CodePermissionDenied, and a tenant over
+// its API rate limit with CodeResourceExhausted.
 func (s *Server) authInterceptor() connect.UnaryInterceptorFunc {
 	return func(next connect.UnaryFunc) connect.UnaryFunc {
 		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
@@ -35,14 +37,21 @@ func (s *Server) authInterceptor() connect.UnaryInterceptorFunc {
 			if !strings.HasPrefix(key, apiKeyPrefix) {
 				return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("an API key is required: send \"Authorization: Bearer fsk_...\""))
 			}
-			tenant, err := s.store.tenantByKeyHash(ctx, hashAPIKey(key))
+			acct, err := s.accountByKeyHash(ctx, hashAPIKey(key))
 			if errors.Is(err, errNotFound) {
 				return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("the API key is not valid"))
 			}
 			if err != nil {
 				return nil, err
 			}
-			return next(context.WithValue(ctx, tenantKey{}, tenant), req)
+			if msg := acct.refusal(); msg != "" {
+				return nil, connect.NewError(connect.CodePermissionDenied, errors.New(msg))
+			}
+			s.noteRateLimits(acct.Tenant, acct.Limits)
+			if rate, burst := acct.Limits[LimitAPIRate], acct.Limits[LimitAPIBurst]; !s.rates.allow(acct.Tenant, rate, burst) {
+				return nil, rateLimited(rate, burst)
+			}
+			return next(context.WithValue(ctx, tenantKey{}, acct.Tenant), req)
 		}
 	}
 }

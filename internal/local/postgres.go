@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
@@ -172,11 +173,23 @@ func (e *embedded) Start(ctx context.Context) (string, error) {
 			"max_connections":         "100",
 		})
 	e.ep = embeddedpostgres.NewDatabase(cfg)
+	// The library writes its own log copy to a new file in the system
+	// temp directory on every start and never removes it. Point the temp
+	// directory at a private one under the state directory while it
+	// starts, and clear that directory on every start and stop.
+	tmp := e.tmpDir()
+	if err := os.MkdirAll(tmp, 0o700); err != nil {
+		return "", err
+	}
+	removeLibraryLogs(tmp)
+	restoreTemp := setTempDir(tmp)
 	done := make(chan error, 1)
 	go func() { done <- e.ep.Start() }()
 	select {
 	case err = <-done:
+		restoreTemp()
 	case <-ctx.Done():
+		go func() { <-done; restoreTemp() }()
 		return "", ctx.Err()
 	}
 	if err != nil {
@@ -226,11 +239,49 @@ func (e *embedded) Stop() error {
 		err = e.ep.Stop()
 		e.ep = nil
 	}
+	// After Stop: the library reads its log file one last time there.
+	removeLibraryLogs(e.tmpDir())
 	if e.log != nil {
 		e.log.Close()
 		e.log = nil
 	}
 	return err
+}
+
+// tmpDir holds the library's temporary log file.
+func (e *embedded) tmpDir() string { return filepath.Join(e.cfg.Dir, "tmp") }
+
+// removeLibraryLogs deletes the log files embedded-postgres left in dir.
+func removeLibraryLogs(dir string) {
+	matches, _ := filepath.Glob(filepath.Join(dir, "embedded_postgres_log*"))
+	for _, m := range matches {
+		_ = os.Remove(m)
+	}
+}
+
+// tempDirMu serialises setTempDir callers.
+var tempDirMu sync.Mutex
+
+// setTempDir makes os.TempDir return dir until the returned function is
+// called. It changes the process environment, so it is only used for the
+// short Postgres start before the local server serves anything; a temp
+// file someone else creates meanwhile lands in dir, which is private.
+func setTempDir(dir string) (restore func()) {
+	tempDirMu.Lock()
+	name := "TMPDIR"
+	if runtime.GOOS == "windows" {
+		name = "TMP"
+	}
+	old, had := os.LookupEnv(name)
+	_ = os.Setenv(name, dir)
+	return sync.OnceFunc(func() {
+		if had {
+			_ = os.Setenv(name, old)
+		} else {
+			_ = os.Unsetenv(name)
+		}
+		tempDirMu.Unlock()
+	})
 }
 
 // checkDataDir refuses to let the library wipe a data directory: it

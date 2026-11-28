@@ -8,6 +8,8 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Mapping, Optional, Sequence, Union
 
+from .errors import FarstarError
+
 JSONValue = Union[None, bool, int, float, str, Sequence["JSONValue"], Mapping[str, "JSONValue"]]
 JSONObject = Mapping[str, JSONValue]
 
@@ -66,12 +68,34 @@ def get_float(obj: JSONObject, key: str) -> float:
 
 
 def get_int(obj: JSONObject, key: str) -> int:
-    return int(get_float(obj, key))
+    """An integer field; int64 values arrive as strings and keep every digit."""
+    value = obj.get(key)
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            pass
+    number = get_float(obj, key)
+    if math.isnan(number) or math.isinf(number):
+        return 0
+    return int(number)
 
 
 def get_object(obj: JSONObject, key: str) -> Optional[JSONObject]:
     value = obj.get(key)
     return value if isinstance(value, Mapping) else None
+
+
+def require_object(obj: JSONObject, key: str) -> JSONObject:
+    """Like get_object, but a missing field raises instead of reading as empty."""
+    value = get_object(obj, key)
+    if value is None:
+        raise FarstarError(f"the server returned no {key}")
+    return value
 
 
 def get_objects(obj: JSONObject, key: str) -> List[JSONObject]:
@@ -109,7 +133,8 @@ def get_duration(obj: JSONObject, key: str) -> Optional[timedelta]:
         return None
     try:
         return timedelta(seconds=float(value[:-1]))
-    except ValueError:
+    except (ValueError, OverflowError):
+        # Not a number, NaN, or longer than a timedelta can hold.
         return None
 
 
@@ -123,12 +148,13 @@ def parse_timestamp(value: str) -> Optional[datetime]:
         return None
     year, month, day, hour, minute, second, fraction, zone = match.groups()
     micros = int((fraction or "0")[:6].ljust(6, "0"))
-    if zone in ("Z", "z"):
-        tz = timezone.utc
-    else:
-        sign = -1 if zone[0] == "-" else 1
-        tz = timezone(sign * timedelta(hours=int(zone[1:3]), minutes=int(zone[4:6])))
     try:
+        if zone in ("Z", "z"):
+            tz = timezone.utc
+        else:
+            # timezone() refuses offsets of 24 hours or more.
+            sign = -1 if zone[0] == "-" else 1
+            tz = timezone(sign * timedelta(hours=int(zone[1:3]), minutes=int(zone[4:6])))
         return datetime(
             int(year), int(month), int(day), int(hour), int(minute), int(second), micros, tz
         )
@@ -197,9 +223,15 @@ def _parse_duration_string(value: str) -> float:
     return total
 
 
+#: The largest google.protobuf.Duration: about 10,000 years.
+_MAX_PROTO_SECONDS = 315_576_000_000
+
+
 def duration_to_proto(value: Duration) -> str:
     """Formats a duration as proto3 JSON: seconds with up to 9 decimals and "s"."""
     seconds = duration_seconds(value)
+    if seconds > _MAX_PROTO_SECONDS:
+        raise ValueError(f"invalid duration: {value!r} is longer than 10,000 years")
     text = f"{seconds:.9f}".rstrip("0").rstrip(".")
     return f"{text}s"
 

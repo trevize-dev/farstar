@@ -27,6 +27,7 @@ from .types import (
     ConnectionTestResult,
     Pool,
     Provider,
+    PublicPort,
     Resources,
     SandboxInfo,
     Secret,
@@ -42,6 +43,7 @@ __all__ = [
     "AsyncConnections",
     "AsyncFarstar",
     "AsyncPools",
+    "AsyncPublicPorts",
     "AsyncSandboxes",
     "AsyncSecrets",
     "AsyncSnapshots",
@@ -49,6 +51,7 @@ __all__ = [
     "Connections",
     "Farstar",
     "Pools",
+    "PublicPorts",
     "Sandboxes",
     "Secrets",
     "Snapshots",
@@ -203,6 +206,7 @@ class Sandboxes:
         """
         out: List[Sandbox] = []
         page_token = ""
+        seen = {page_token}
         while True:
             request = m.ListSandboxesRequest(
                 labels=labels or _EMPTY,
@@ -214,8 +218,10 @@ class Sandboxes:
                 self._control.call(m.SANDBOX_SERVICE, "ListSandboxes", request.to_json())
             )
             out.extend(self._handle(info) for info in page.sandboxes)
-            if not page.next_page_token or page.next_page_token == page_token:
+            # A token handed out before would loop forever: stop there.
+            if not page.next_page_token or page.next_page_token in seen:
                 return out
+            seen.add(page.next_page_token)
             page_token = page.next_page_token
 
 
@@ -475,6 +481,37 @@ class Pools:
         self._control.call(m.POOL_SERVICE, "DeletePool", m.NameRequest(name).to_json())
 
 
+class PublicPorts:
+    """Ports published on public hostnames, reachable without a Farstar token.
+
+    Anyone with the URL reaches the port: only publish a port whose
+    application authenticates its users itself. See docs/public-ports.md.
+    """
+
+    def __init__(self, control: ControlPlane) -> None:
+        self._control = control
+
+    def publish(self, sandbox_id: str, port: int) -> PublicPort:
+        """Publishes a port. Publishing a port that is already public returns
+        its existing hostname."""
+        request = m.PublicPortRequest(sandbox_id=sandbox_id, port=port)
+        return m.public_port_from_response(
+            self._control.call(m.PUBLIC_PORT_SERVICE, "PublishPort", request.to_json())
+        )
+
+    def list(self, sandbox_id: str = "") -> List[PublicPort]:
+        """The tenant's public ports, or only one sandbox's."""
+        request = {"sandboxId": sandbox_id} if sandbox_id else {}
+        return m.public_ports_from_response(
+            self._control.call(m.PUBLIC_PORT_SERVICE, "ListPublicPorts", request)
+        )
+
+    def unpublish(self, sandbox_id: str, port: int) -> None:
+        """Revokes the hostname and closes connections open through it."""
+        request = m.PublicPortRequest(sandbox_id=sandbox_id, port=port)
+        self._control.call(m.PUBLIC_PORT_SERVICE, "UnpublishPort", request.to_json())
+
+
 class UsageAPI:
     """How much sandbox time was used."""
 
@@ -520,6 +557,8 @@ class Farstar:
         self.secrets = Secrets(control)
         self.secret_stores = SecretStores(control)
         self.pools = Pools(control)
+        #: Ports published on public hostnames; see docs/public-ports.md.
+        self.public_ports = PublicPorts(control)
         self.usage = UsageAPI(control)
         #: Named, long-lived units of work in sandboxes (docs/sessions.md).
         self.sessions = Sessions(control)
@@ -631,6 +670,7 @@ class AsyncSandboxes:
         """
         out: List[AsyncSandbox] = []
         page_token = ""
+        seen = {page_token}
         while True:
             request = m.ListSandboxesRequest(
                 labels=labels or _EMPTY,
@@ -642,8 +682,10 @@ class AsyncSandboxes:
                 await self._control.call(m.SANDBOX_SERVICE, "ListSandboxes", request.to_json())
             )
             out.extend(self._handle(info) for info in page.sandboxes)
-            if not page.next_page_token or page.next_page_token == page_token:
+            # A token handed out before would loop forever: stop there.
+            if not page.next_page_token or page.next_page_token in seen:
                 return out
+            seen.add(page.next_page_token)
             page_token = page.next_page_token
 
 
@@ -889,6 +931,33 @@ class AsyncPools:
         await self._control.call(m.POOL_SERVICE, "DeletePool", m.NameRequest(name).to_json())
 
 
+class AsyncPublicPorts:
+    """Async twin of PublicPorts."""
+
+    def __init__(self, control: AsyncControlPlane) -> None:
+        self._control = control
+
+    async def publish(self, sandbox_id: str, port: int) -> PublicPort:
+        """Publishes a port. Publishing a port that is already public returns
+        its existing hostname."""
+        request = m.PublicPortRequest(sandbox_id=sandbox_id, port=port)
+        return m.public_port_from_response(
+            await self._control.call(m.PUBLIC_PORT_SERVICE, "PublishPort", request.to_json())
+        )
+
+    async def list(self, sandbox_id: str = "") -> List[PublicPort]:
+        """The tenant's public ports, or only one sandbox's."""
+        request = {"sandboxId": sandbox_id} if sandbox_id else {}
+        return m.public_ports_from_response(
+            await self._control.call(m.PUBLIC_PORT_SERVICE, "ListPublicPorts", request)
+        )
+
+    async def unpublish(self, sandbox_id: str, port: int) -> None:
+        """Revokes the hostname and closes connections open through it."""
+        request = m.PublicPortRequest(sandbox_id=sandbox_id, port=port)
+        await self._control.call(m.PUBLIC_PORT_SERVICE, "UnpublishPort", request.to_json())
+
+
 class AsyncUsageAPI:
     """How much sandbox time was used."""
 
@@ -929,6 +998,7 @@ class AsyncFarstar:
         self.secrets = AsyncSecrets(control)
         self.secret_stores = AsyncSecretStores(control)
         self.pools = AsyncPools(control)
+        self.public_ports = AsyncPublicPorts(control)
         self.usage = AsyncUsageAPI(control)
         self.sessions = AsyncSessions(control)
         self.environments = AsyncEnvironments(control)

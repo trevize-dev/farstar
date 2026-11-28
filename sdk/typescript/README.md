@@ -41,8 +41,11 @@ const farstar = new Farstar({
   apiKey: "...",                      // default: FARSTAR_API_KEY
   baseUrl: "https://api.farstar.sh",  // default: FARSTAR_API_URL, then https://api.farstar.sh
   fetch,                              // optional custom fetch
+  timeout: "15m",                     // per control-plane call; the default
 });
 ```
+
+A control-plane call that takes longer than `timeout` fails with code `deadline_exceeded`. Relay calls (commands, files, terminals) have no default limit; use their `timeout` or `signal`.
 
 Durations are a number of seconds or a string such as `"90s"`, `"30m"`, `"1h30m"` or `"2d"`.
 
@@ -131,6 +134,8 @@ term.resize(100, 30);
 term.close();
 ```
 
+Large input is split into 256 KiB frames. Output that arrives before the first `onData` listener is kept for it, up to the last 1 MiB. `cols` and `rows` must be whole numbers from 1 to 65535. Browsers cannot set headers on a WebSocket, so the terminal sends the sandbox token as a `token` query parameter; the relay removes it before the request reaches the sandbox. When the relay refuses the token and the client can mint a new one, the terminal retries once.
+
 ### Ports and previews
 
 Every port of a sandbox is served at `<previewScheme>://<port>-<id>.<previewDomain>`. The scheme is `https`, or `http` on an installation that serves previews without TLS; `previewUrl` uses the one the sandbox reports in `sandbox.info.previewScheme`.
@@ -141,11 +146,40 @@ await sandbox.previewUrl(3000, { token: true });   // shareable link carrying a 
 await sandbox.previewUrl(3000, { token: true, ttl: "10m" });
 ```
 
+The preview domain must be a plain hostname, optionally with a port and a scheme (`http://preview.localhost:8080`). A domain with a path, a query, a fragment or user info is refused, so a link and its token cannot be sent to another host.
+
+### Public ports
+
+A public port is reachable on a hostname of its own **without any Farstar token**: anyone with the URL reaches it. Only publish a port whose application authenticates its users itself. See [docs/public-ports.md](../../docs/public-ports.md).
+
+```ts
+const port = await farstar.publicPorts.publish(sandbox.id, 3000); // again: the same hostname
+port.url;                                                         // use as given; do not build it from port.label
+await farstar.publicPorts.list();                                 // the tenant's; or { sandboxId }
+await farstar.publicPorts.unpublish(sandbox.id, 3000);            // revokes the hostname
+```
+
 ### Status
 
 ```ts
 await sandbox.status();     // { connected, classes }: is the agent connected to the relay?
 await sandbox.agentInfo();  // { version, hostname, os, arch }
+```
+
+### Supervised processes and keep-alive holds
+
+```ts
+// A long-running process the sandbox agent supervises (restarted on exit and after a stop and start).
+await sandbox.processes.put("web", { cmd: ["npm", "run", "dev"], cwd: "/work", restart: "always", keepAwake: true });
+await sandbox.processes.get("web");                 // { state, pid, restarts, exitCode, log, ... }
+await sandbox.processes.logs("web", { tail: 50 });
+await sandbox.processes.remove("web");
+
+await sandbox.activity.get();                       // { busy, reasons, lastActiveAt, idleSeconds }
+await sandbox.activity.hold("build", 600);          // keep a session's sandbox awake for 10 minutes
+await sandbox.activity.release("build");
+
+await sandbox.relayToken();                         // a valid sandbox token, for raw relay calls
 ```
 
 ## Using a sandbox from a browser

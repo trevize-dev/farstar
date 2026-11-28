@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"strings"
@@ -690,5 +691,136 @@ func TestRefusesUnmanaged(t *testing.T) {
 
 	if out, err := rawDocker("inspect", "--format", "{{.State.Status}}", id); err != nil || out != "running" {
 		t.Errorf("unmanaged container is %q (%v), want it untouched and running", out, err)
+	}
+}
+
+func TestIsDaemonError(t *testing.T) {
+	cases := map[string]bool{
+		"Error response from daemon: container abc is not running":                       true,
+		"Cannot connect to the Docker daemon at unix:///var/run/docker.sock.":            true,
+		"error during connect: Get http://x: dial unix: connect: connection refused":     true,
+		"curl: (7) Failed to connect to localhost port 5432: Connection refused":         false,
+		"psql: error: connection to server at \"db\" failed: Connection refused":         false,
+		"nc: connect to 127.0.0.1 port 80 (tcp) failed: Connection refused\n":            false,
+		"some output\nError response from daemon: printed by the command, not by docker": false,
+	}
+	for msg, want := range cases {
+		if got := isDaemonError([]byte(msg)); got != want {
+			t.Errorf("isDaemonError(%q) = %v, want %v", msg, got, want)
+		}
+	}
+}
+
+func TestStrippedEnv(t *testing.T) {
+	env := []string{
+		"PATH=/usr/bin",
+		"HTTPS_PROXY=http://farstar:tok@egress:3128",
+		"https_proxy=http://farstar:tok@egress:3128",
+		"NO_PROXY=localhost",
+		"NODE_USE_ENV_PROXY=1",
+		"FARSTAR_TOKEN=abc",
+		"OPENAI_API_KEY=fst_ph_0123456789",
+		"SSL_CERT_FILE=/etc/farstar/bundle.pem",
+		"USER_VAR=kept",
+		"EMPTY_PROXY=",
+		"HTTP_PROXY=",
+		"BAD KEY=fst_ph_x",
+	}
+	got := strings.Join(strippedEnv(env), ",")
+	want := "FARSTAR_TOKEN,HTTPS_PROXY,NODE_USE_ENV_PROXY,NO_PROXY,OPENAI_API_KEY,https_proxy"
+	if got != want {
+		t.Errorf("strippedEnv = %s, want %s", got, want)
+	}
+}
+
+func TestNewPidsLimit(t *testing.T) {
+	for v, want := range map[string]int{"": defaultPidsLimit, "0": 0, "100": 100} {
+		d, err := New(provider.Credentials{"pids_limit": v})
+		if err != nil {
+			t.Fatalf("New(pids_limit=%q): %v", v, err)
+		}
+		if d.pidsLimit != want {
+			t.Errorf("pids_limit %q: got %d, want %d", v, d.pidsLimit, want)
+		}
+	}
+	for _, v := range []string{"-1", "x", "1.5"} {
+		if _, err := New(provider.Credentials{"pids_limit": v}); err == nil {
+			t.Errorf("New(pids_limit=%q) accepted it", v)
+		}
+	}
+}
+
+// TestSnapshotStripsSandboxEnv checks that a snapshot image carries no value
+// of the per-sandbox variables, and that the new limits are applied.
+func TestSnapshotStripsSandboxEnv(t *testing.T) {
+	d := newTestDriver(t, nil)
+	ctx := testCtx(t)
+	spec := testSpec()
+	spec.MemoryMB = 256
+	spec.Env = map[string]string{
+		"HTTPS_PROXY":    "http://farstar:egress-token-secret@egress:3128",
+		"https_proxy":    "http://farstar:egress-token-secret@egress:3128",
+		"NO_PROXY":       "localhost,relay",
+		"FARSTAR_THING":  "agent-token-secret",
+		"OPENAI_API_KEY": "fst_ph_placeholdervalue",
+		"KEEP_ME":        "yes",
+	}
+	sb := mustCreate(t, d, spec)
+
+	out, err := rawDocker("container", "inspect", "--format", "{{.HostConfig.PidsLimit}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}", sb.ID)
+	if err != nil {
+		t.Fatalf("inspect: %v: %s", err, out)
+	}
+	if want := fmt.Sprintf("%d %d %d", defaultPidsLimit, 256<<20, 256<<20); out != want {
+		t.Errorf("limits = %q, want %q", out, want)
+	}
+
+	ref, err := d.Snapshot(ctx, sb.ID, "env-strip-"+randomSuffix(t))
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	t.Cleanup(func() { _ = d.DeleteSnapshot(context.Background(), ref) })
+
+	out, err = rawDocker("image", "inspect", "--format", "{{json .Config.Env}}", ref)
+	if err != nil {
+		t.Fatalf("image inspect: %v: %s", err, out)
+	}
+	for _, leak := range []string{"egress-token-secret", "agent-token-secret", "fst_ph_", "relay"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("snapshot env carries %q: %s", leak, out)
+		}
+	}
+	if !strings.Contains(out, `"KEEP_ME=yes"`) {
+		t.Errorf("snapshot env lost KEEP_ME: %s", out)
+	}
+
+	// A sandbox from the snapshot sees the stripped variables as empty.
+	sb2 := mustCreate(t, d, provider.Spec{Snapshot: ref, Labels: testSpec().Labels})
+	res := mustExec(t, d, sb2.ID, "sh", "-c", `printf '%s|%s' "$HTTPS_PROXY" "$KEEP_ME"`)
+	if got := string(res.Stdout); got != "|yes" {
+		t.Errorf("env in restored sandbox = %q, want %q", got, "|yes")
+	}
+}
+
+func TestWriteFileNilData(t *testing.T) {
+	d := newTestDriver(t, nil)
+	sb := mustCreate(t, d, testSpec())
+	if err := d.WriteFile(testCtx(t), sb.ID, "/tmp/empty", nil, 0o644); err != nil {
+		t.Fatalf("WriteFile(nil): %v", err)
+	}
+	res := mustExec(t, d, sb.ID, "sh", "-c", "wc -c < /tmp/empty")
+	if got := strings.TrimSpace(string(res.Stdout)); got != "0" {
+		t.Errorf("size = %q, want 0", got)
+	}
+}
+
+func TestCreateRejectsNaNCPU(t *testing.T) {
+	d, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cpu := range []float64{math.NaN(), math.Inf(1)} {
+		_, err := d.Create(context.Background(), provider.Spec{Image: testImage, CPU: cpu})
+		wantKind(t, fmt.Sprintf("Create(CPU=%v)", cpu), err, provider.KindInvalid)
 	}
 }

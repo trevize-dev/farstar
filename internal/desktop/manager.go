@@ -213,7 +213,18 @@ type stack struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
-	wg     sync.WaitGroup // supervisors
+	wg     sync.WaitGroup // supervisors and health checks
+
+	// startMu makes starting a process and stopping the stack exclusive: a
+	// process is either started before teardown signals the group, and so
+	// receives the signals, or not at all.
+	startMu  sync.Mutex
+	stopping bool
+
+	// marker is set in the environment of every process of the stack, and
+	// so inherited by everything they start. Teardown finds processes that
+	// left the process group (with setsid) by it.
+	marker string
 
 	// The watchdog is the process group's leader. It kills the group when
 	// its stdin, a pipe held by this process, reaches end of file.
@@ -269,10 +280,14 @@ func withDefaults(o Options) Options {
 }
 
 // compatible reports whether a running desktop satisfies a request. Fields
-// the request leaves at zero accept whatever is running.
-func compatible(running, want Options) bool {
-	return (want.Width == 0 || want.Width == running.Width) &&
-		(want.Height == 0 || want.Height == running.Height) &&
+// the request leaves at zero accept whatever is running. On an existing
+// display (external) the size is not the manager's to choose, so it is not
+// compared.
+func compatible(running, want Options, external bool) bool {
+	sizeOK := external ||
+		((want.Width == 0 || want.Width == running.Width) &&
+			(want.Height == 0 || want.Height == running.Height))
+	return sizeOK &&
 		(want.FPS == 0 || want.FPS == running.FPS) &&
 		want.ReadOnly == running.ReadOnly
 }
@@ -336,7 +351,7 @@ func (m *Manager) Start(ctx context.Context, opts Options) (Status, error) {
 	running := m.run
 	m.mu.Unlock()
 	if running != nil {
-		if !compatible(running.opts, opts) {
+		if !compatible(running.opts, opts, m.cfg.Display != "") {
 			return m.Status(), ErrConflict
 		}
 		return m.Status(), nil
@@ -382,6 +397,10 @@ func (m *Manager) launch(ctx context.Context, opts Options) (*stack, error) {
 	if _, err := rand.Read(secret); err != nil {
 		return nil, fmt.Errorf("desktop: generating the voxl credential: %w", err)
 	}
+	marker := make([]byte, 12)
+	if _, err := rand.Read(marker); err != nil {
+		return nil, fmt.Errorf("desktop: %w", err)
+	}
 
 	st := &stack{
 		m:        m,
@@ -390,6 +409,7 @@ func (m *Manager) launch(ctx context.Context, opts Options) (*stack, error) {
 		xvfbPath: xvfbPath,
 		display:  m.cfg.Display,
 		password: hex.EncodeToString(secret),
+		marker:   hex.EncodeToString(marker),
 		started:  time.Now(),
 		readyCh:  make(chan struct{}),
 		failCh:   make(chan struct{}),
@@ -415,8 +435,12 @@ func (m *Manager) launch(ctx context.Context, opts Options) (*stack, error) {
 		st.wg.Add(1)
 		go st.supervise("Xvfb", xvfb, func() (*proc, error) {
 			// The display number has to stay the same: programs already
-			// running on the desktop were told to use it.
-			return st.startProc("Xvfb", st.xvfbPath, st.xvfbArgs(st.display), os.Environ(), nil)
+			// running on the desktop were told to use it. The Xvfb that
+			// died may have left its lock and socket behind, which would
+			// make the new one refuse the display.
+			display := st.currentDisplay()
+			clearDisplayLock(display)
+			return st.startProc("Xvfb", st.xvfbPath, st.xvfbArgs(display), os.Environ(), nil)
 		}, st.noteExit)
 	}
 	if len(wm) > 0 {
@@ -457,7 +481,15 @@ func (m *Manager) launch(ctx context.Context, opts Options) (*stack, error) {
 
 // watchdogScript waits for its stdin to close, which happens when the
 // process holding the Manager exits for any reason, and then ends the group.
-const watchdogScript = `trap '' TERM INT HUP; read -r _; kill -TERM 0 2>/dev/null; sleep 2; kill -KILL 0`
+// Before the final kill it also kills the processes that carry the stack's
+// marker but left the group (with setsid), where /proc lists them.
+const watchdogScript = `trap '' TERM INT HUP; read -r _; kill -TERM 0 2>/dev/null; sleep 2
+for p in /proc/[0-9]*; do
+  n=${p#/proc/}
+  [ "$n" = "$$" ] && continue
+  tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -qx "` + envMarker + `=$` + envMarker + `" && kill -KILL "$n" 2>/dev/null
+done
+kill -KILL 0`
 
 func (st *stack) startWatchdog(sh string) error {
 	pr, pw, err := os.Pipe()
@@ -465,6 +497,7 @@ func (st *stack) startWatchdog(sh string) error {
 		return fmt.Errorf("desktop: %w", err)
 	}
 	cmd := exec.Command(sh, "-c", watchdogScript)
+	cmd.Env = st.env(os.Environ())
 	cmd.Stdin = pr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -487,15 +520,59 @@ func (st *stack) redact(s string) string {
 	return strings.ReplaceAll(s, st.password, "[redacted]")
 }
 
+// envMarker is the variable that carries the stack's marker.
+const envMarker = "FARSTAR_DESKTOP_STACK"
+
+// env returns env with the stack's marker set.
+func (st *stack) env(env []string) []string {
+	return setEnv(env, envMarker, st.marker)
+}
+
+func (st *stack) currentDisplay() string {
+	st.m.mu.Lock()
+	defer st.m.mu.Unlock()
+	return st.display
+}
+
+// clearDisplayLock removes the lock file and socket an X server left for
+// display when it died without cleaning up. A lock whose process is alive
+// belongs to a running server and is left alone.
+func clearDisplayLock(display string) {
+	n, ok := strings.CutPrefix(display, ":")
+	if !ok || n == "" {
+		return
+	}
+	if _, err := strconv.Atoi(n); err != nil {
+		return
+	}
+	lock := "/tmp/.X" + n + "-lock"
+	raw, err := os.ReadFile(lock)
+	if err != nil {
+		return
+	}
+	if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+		if err := syscall.Kill(pid, 0); err == nil || errors.Is(err, syscall.EPERM) {
+			return
+		}
+	}
+	_ = os.Remove(lock)
+	_ = os.Remove("/tmp/.X11-unix/X" + n)
+}
+
 // startProc starts a process in the stack's process group, capturing its
 // recent output.
 func (st *stack) startProc(name, path string, args, env []string, extra []*os.File) (*proc, error) {
+	st.startMu.Lock()
+	defer st.startMu.Unlock()
+	if st.stopping {
+		return nil, context.Canceled
+	}
 	if err := st.ctx.Err(); err != nil {
 		return nil, err
 	}
 	out := &tail{max: 4096}
 	cmd := exec.Command(path, args...)
-	cmd.Env = env
+	cmd.Env = st.env(env)
 	cmd.Stdout = out
 	cmd.Stderr = out
 	cmd.ExtraFiles = extra
@@ -718,21 +795,35 @@ func (st *stack) startVoxl() (*proc, error) {
 	st.port = port
 	st.ready = false
 	st.m.mu.Unlock()
-	go st.watchHealth(p, port)
+	st.wg.Add(1)
+	go func() {
+		defer st.wg.Done()
+		st.watchHealth(p, port)
+	}()
 	return p, nil
 }
 
 // watchHealth marks voxl ready once it answers its health check.
+//
+// The port was free when it was picked, but another process may have taken
+// it before voxl did. So an answer only counts when the socket that gave it
+// belongs to a process of this stack; until then the proxy, which sends
+// voxl's password, is not pointed at the port.
 func (st *stack) watchHealth(p *proc, port int) {
 	hc := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 	url := "http://127.0.0.1:" + strconv.Itoa(port) + "/healthz"
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
+	warned := false
 	for {
-		if resp, err := hc.Get(url); err == nil {
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
+		if st.healthy(hc, url) {
+			owned, err := listenerOwnedBy(port, st.marker)
+			if err == nil && owned {
 				break
+			}
+			if !warned {
+				warned = true
+				st.m.cfg.Logger.Warn("desktop: another process answers on voxl's port; waiting for voxl", "port", port, "error", err)
 			}
 		}
 		select {
@@ -755,6 +846,20 @@ func (st *stack) watchHealth(p *proc, port int) {
 	}
 	st.m.mu.Unlock()
 	st.readyOnce.Do(func() { close(st.readyCh) })
+}
+
+// healthy reports whether url answers 200. The request ends with the stack.
+func (st *stack) healthy(hc *http.Client, url string) bool {
+	req, err := http.NewRequestWithContext(st.ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }
 
 // Stop ends the desktop and every process started for it. It is idempotent.
@@ -781,6 +886,9 @@ func (st *stack) signal(sig syscall.Signal) {
 }
 
 func (m *Manager) teardown(st *stack) {
+	st.startMu.Lock()
+	st.stopping = true
+	st.startMu.Unlock()
 	st.cancel()
 	st.signal(syscall.SIGTERM)
 	stopped := make(chan struct{})
@@ -795,9 +903,15 @@ func (m *Manager) teardown(st *stack) {
 	// The watchdog ignores SIGTERM, so this also ends it, along with
 	// anything that outlived the grace period.
 	st.signal(syscall.SIGKILL)
+	// Processes that left the group with setsid did not get the signals.
+	// One of them may be a process a supervisor waits for.
+	killMarked(st.marker)
 	<-stopped
 	_ = st.watchdogPipe.Close()
 	<-st.watchdogDone
+	if st.xvfbPath != "" {
+		clearDisplayLock(st.currentDisplay())
+	}
 	m.mu.Lock()
 	if m.run == st {
 		m.run = nil

@@ -15,12 +15,14 @@ import (
 	"farstar.sh/farstar/internal/control"
 	"farstar.sh/farstar/internal/egress"
 	"farstar.sh/farstar/internal/keyring"
+	"farstar.sh/farstar/internal/provider"
 	"farstar.sh/farstar/internal/secretstore"
 
 	// Secret store drivers register themselves on import.
 	_ "farstar.sh/farstar/internal/secretstore/vault"
 
 	// Sandbox provider drivers register themselves on import.
+	_ "farstar.sh/farstar/internal/provider/boat"
 	_ "farstar.sh/farstar/internal/provider/daytona"
 	_ "farstar.sh/farstar/internal/provider/docker"
 	_ "farstar.sh/farstar/internal/provider/e2b"
@@ -47,6 +49,19 @@ func secretStoreOptions() (secretstore.Options, error) {
 	return secretstore.Options{AllowPrivate: allow}, nil
 }
 
+// boolEnv reads an optional true/false setting.
+func boolEnv(name string) (bool, error) {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return false, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("%s must be true or false", name)
+	}
+	return b, nil
+}
+
 func requireEnv(name string) (string, error) {
 	v := strings.TrimSpace(os.Getenv(name))
 	if v == "" {
@@ -56,7 +71,7 @@ func requireEnv(name string) (string, error) {
 }
 
 // extraServices builds the control-plane and egress services.
-func extraServices(ctx context.Context, enabled map[string]bool, addrs map[string]string, signing ed25519.PrivateKey, verify ed25519.PublicKey, log *slog.Logger) ([]service, error) {
+func extraServices(ctx context.Context, enabled map[string]bool, addrs map[string]string, signing ed25519.PrivateKey, verify ed25519.PublicKey, log *slog.Logger, gs *gates) ([]service, error) {
 	if !enabled[modeControl] && !enabled[modeEgress] {
 		return nil, nil
 	}
@@ -77,12 +92,34 @@ func extraServices(ctx context.Context, enabled map[string]bool, addrs map[strin
 	var resolver egress.GrantResolver
 	closeResolver := func() {}
 	var cp *control.Server
+	// On a failure part-way, release what was already built.
+	ok := false
+	defer func() {
+		if !ok {
+			closeServices(services)
+		}
+	}()
 
 	if enabled[modeControl] {
 		relayURL, err := requireEnv("FARSTAR_RELAY_PUBLIC_URL")
 		if err != nil {
 			return nil, err
 		}
+		allowPrivateProviders, err := boolEnv("FARSTAR_PROVIDER_ALLOW_PRIVATE")
+		if err != nil {
+			return nil, err
+		}
+		limits, err := serverLimits()
+		if err != nil {
+			return nil, err
+		}
+		proxyHeader, proxyHops, err := trustedProxy()
+		if err != nil {
+			return nil, err
+		}
+		// Driver HTTP clients check every dialled address too, so a name
+		// that resolves to a private address after it was saved is refused.
+		provider.GuardPrivateAddresses(!allowPrivateProviders)
 		cp, err = control.New(ctx, control.Config{
 			DatabaseURL:      dbURL,
 			SigningKey:       signing,
@@ -94,7 +131,16 @@ func extraServices(ctx context.Context, enabled map[string]bool, addrs map[strin
 			AgentDir:         envOr("FARSTAR_AGENT_DIR", "/usr/local/share/farstar/agents"),
 			MachineProviders: strings.FieldsFunc(os.Getenv("FARSTAR_MACHINE_PROVIDERS"), func(r rune) bool { return r == ',' || r == ' ' }),
 			BootstrapAPIKey:  os.Getenv("FARSTAR_BOOTSTRAP_API_KEY"),
+			PublicURL:        strings.TrimSpace(os.Getenv("FARSTAR_PUBLIC_URL")),
+			Boat:             boatConfig(),
+			Limits:           limits,
 			Logger:           log.With("mode", modeControl),
+
+			TrustedProxyHeader: proxyHeader,
+			TrustedProxyHops:   proxyHops,
+
+			// Provider connections on loopback and private networks.
+			AllowPrivateProviderURLs: allowPrivateProviders,
 		})
 		if err != nil {
 			return nil, err
@@ -113,9 +159,18 @@ func extraServices(ctx context.Context, enabled map[string]bool, addrs map[strin
 	}
 
 	if enabled[modeEgress] {
+		var gate *control.TenantGate
+		if cp != nil {
+			gate = cp.TenantGate()
+		} else {
+			// Shared with a relay in this process, if any.
+			if gate, err = gs.standalone(ctx, dbURL, log.With("mode", modeEgress)); err != nil {
+				return nil, err
+			}
+		}
 		if resolver == nil {
 			r, closeFn, err := control.NewEgressResolver(ctx, control.EgressResolverConfig{
-				DatabaseURL: dbURL, Keyring: ring, SecretStores: storeOpts, Logger: log.With("mode", modeEgress),
+				DatabaseURL: dbURL, Keyring: ring, SecretStores: storeOpts, Logger: log.With("mode", modeEgress), Gate: gate,
 			})
 			if err != nil {
 				return nil, err
@@ -134,17 +189,24 @@ func extraServices(ctx context.Context, enabled map[string]bool, addrs map[strin
 			PublicKeys: []ed25519.PublicKey{verify},
 			Resolver:   cached,
 			Logger:     log.With("mode", modeEgress),
+			Meter:      gate.EgressMeter(),
 		})
 		services = append(services, service{
 			name:    modeEgress,
 			addr:    addrs[modeEgress],
 			handler: proxy,
+			// The proxy's own server keeps its short header timeout, small
+			// header limit and idle timeout, and its Shutdown drains open
+			// CONNECT tunnels.
+			serve:    proxy.Serve,
+			shutdown: proxy.Shutdown,
 			close: func() {
 				_ = proxy.Close()
 				closeResolver()
 			},
 		})
 	}
+	ok = true
 	return services, nil
 }
 

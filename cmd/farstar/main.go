@@ -117,7 +117,10 @@ func mintToken(args []string) error {
 // healthcheck probes /healthz on every mode this process is configured to
 // run, so container health checks need no extra tools in the image.
 func healthcheck(ctx context.Context) error {
-	cfg := loadAddrs()
+	cfg, err := loadAddrs()
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	for mode, addr := range cfg {

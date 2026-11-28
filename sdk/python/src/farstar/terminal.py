@@ -6,7 +6,9 @@ Needs the ``websockets`` package: ``pip install "farstar[terminal]"``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
+from ssl import SSLContext
 from types import TracebackType
 from typing import TYPE_CHECKING, AsyncIterator, Dict, Iterator, Optional, Type, Union
 
@@ -40,7 +42,23 @@ def _handshake_error(exc: Exception) -> FarstarError:
     return TerminalError(f"could not open the terminal: {exc}")
 
 
-def open_terminal(url: str, token: str, start: PTYStart) -> Terminal:
+def _closed(exc: BaseException) -> TerminalError:
+    return TerminalError(f"the terminal is closed: {exc}" if str(exc) else "the terminal is closed")
+
+
+def _remaining(deadline: Optional[float], now: float) -> Optional[float]:
+    """Seconds left until ``deadline``; raises TimeoutError once it has passed."""
+    if deadline is None:
+        return None
+    left = deadline - now
+    if left <= 0:
+        raise TimeoutError("timed out waiting for the terminal")
+    return left
+
+
+def open_terminal(
+    url: str, token: str, start: PTYStart, *, ssl: Optional[SSLContext] = None
+) -> Terminal:
     try:
         from websockets.exceptions import WebSocketException
         from websockets.sync.client import connect
@@ -52,6 +70,7 @@ def open_terminal(url: str, token: str, start: PTYStart) -> Terminal:
             additional_headers=_headers(token),
             user_agent_header=USER_AGENT,
             open_timeout=_OPEN_TIMEOUT,
+            ssl=ssl,
         )
     except (WebSocketException, OSError, TimeoutError) as exc:
         raise _handshake_error(exc) from exc
@@ -67,19 +86,31 @@ def open_terminal(url: str, token: str, start: PTYStart) -> Terminal:
     return terminal
 
 
-async def open_async_terminal(url: str, token: str, start: PTYStart) -> AsyncTerminal:
+async def open_async_terminal(
+    url: str, token: str, start: PTYStart, *, ssl: Optional[SSLContext] = None
+) -> AsyncTerminal:
     try:
         from websockets.asyncio.client import connect
         from websockets.exceptions import WebSocketException
     except ImportError as exc:
         raise TerminalError(_MISSING) from exc
     try:
-        conn = await connect(
-            url,
-            additional_headers=_headers(token),
-            user_agent_header=USER_AGENT,
-            open_timeout=_OPEN_TIMEOUT,
-        )
+        # ssl is passed only when given: an explicit None would turn TLS off.
+        if ssl is None:
+            conn = await connect(
+                url,
+                additional_headers=_headers(token),
+                user_agent_header=USER_AGENT,
+                open_timeout=_OPEN_TIMEOUT,
+            )
+        else:
+            conn = await connect(
+                url,
+                additional_headers=_headers(token),
+                user_agent_header=USER_AGENT,
+                open_timeout=_OPEN_TIMEOUT,
+                ssl=ssl,
+            )
     except (WebSocketException, OSError, asyncio.TimeoutError) as exc:
         raise _handshake_error(exc) from exc
     terminal = AsyncTerminal(conn)
@@ -126,18 +157,19 @@ class Terminal:
         try:
             for chunk in pty_chunks(data):
                 self._conn.send(chunk)
-        except ConnectionClosed as exc:
+        except (ConnectionClosed, OSError) as exc:
             self._done = True
-            raise TerminalError("the terminal is closed") from exc
+            raise _closed(exc) from exc
 
     def resize(self, cols: int, rows: int) -> None:
         from websockets.exceptions import ConnectionClosed
 
+        message = pty_resize(cols, rows)
         try:
-            self._conn.send(pty_resize(cols, rows))
-        except ConnectionClosed as exc:
+            self._conn.send(message)
+        except (ConnectionClosed, OSError) as exc:
             self._done = True
-            raise TerminalError("the terminal is closed") from exc
+            raise _closed(exc) from exc
 
     def read(self, timeout: Optional[float] = None) -> Optional[bytes]:
         """Returns the next chunk of output, or None once the terminal ended.
@@ -149,20 +181,31 @@ class Terminal:
 
         deadline = None if timeout is None else time.monotonic() + timeout
         while not self._done:
-            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            remaining = _remaining(deadline, time.monotonic())
             try:
                 message = self._conn.recv(timeout=remaining)
             except ConnectionClosed:
-                self._done = True
+                self._finish()
                 break
+            except TimeoutError:
+                raise
+            except OSError as exc:
+                self._finish()
+                raise _closed(exc) from exc
             if isinstance(message, bytes):
                 return message
             code = pty_exit_code(message)
             if code is not None:
                 # The agent drains all output before it reports the exit.
                 self._exit_code = code
-                self._done = True
+                self._finish()
         return None
+
+    def _finish(self) -> None:
+        """Marks the terminal done and closes the socket, which nothing reads any more."""
+        self._done = True
+        with contextlib.suppress(OSError):
+            self._conn.close()
 
     def __iter__(self) -> Iterator[bytes]:
         while True:
@@ -175,7 +218,9 @@ class Terminal:
         """Discards output until the command exits and returns its exit code."""
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
-            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            # Checked before every read: output that keeps arriving must not
+            # keep the wait going past its timeout.
+            remaining = _remaining(deadline, time.monotonic())
             if self.read(timeout=remaining) is None:
                 break
         if self._exit_code is None:
@@ -223,18 +268,19 @@ class AsyncTerminal:
         try:
             for chunk in pty_chunks(data):
                 await self._conn.send(chunk)
-        except ConnectionClosed as exc:
+        except (ConnectionClosed, OSError) as exc:
             self._done = True
-            raise TerminalError("the terminal is closed") from exc
+            raise _closed(exc) from exc
 
     async def resize(self, cols: int, rows: int) -> None:
         from websockets.exceptions import ConnectionClosed
 
+        message = pty_resize(cols, rows)
         try:
-            await self._conn.send(pty_resize(cols, rows))
-        except ConnectionClosed as exc:
+            await self._conn.send(message)
+        except (ConnectionClosed, OSError) as exc:
             self._done = True
-            raise TerminalError("the terminal is closed") from exc
+            raise _closed(exc) from exc
 
     async def read(self, timeout: Optional[float] = None) -> Optional[bytes]:
         """Returns the next chunk of output, or None once the terminal ended.
@@ -247,21 +293,32 @@ class AsyncTerminal:
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
         while not self._done:
-            remaining = None if deadline is None else max(0.0, deadline - loop.time())
+            remaining = _remaining(deadline, loop.time())
             try:
                 message = await asyncio.wait_for(self._conn.recv(), remaining)
             except ConnectionClosed:
-                self._done = True
+                await self._finish()
                 break
             except asyncio.TimeoutError as exc:
+                # Before OSError: on Python 3.11+ this is the built-in
+                # TimeoutError, which is an OSError.
                 raise TimeoutError("timed out waiting for terminal output") from exc
+            except OSError as exc:
+                await self._finish()
+                raise _closed(exc) from exc
             if isinstance(message, bytes):
                 return message
             code = pty_exit_code(message)
             if code is not None:
                 self._exit_code = code
-                self._done = True
+                await self._finish()
         return None
+
+    async def _finish(self) -> None:
+        """Marks the terminal done and closes the socket, which nothing reads any more."""
+        self._done = True
+        with contextlib.suppress(OSError):
+            await self._conn.close()
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         while True:
@@ -275,7 +332,7 @@ class AsyncTerminal:
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
         while True:
-            remaining = None if deadline is None else max(0.0, deadline - loop.time())
+            remaining = _remaining(deadline, loop.time())
             if await self.read(timeout=remaining) is None:
                 break
         if self._exit_code is None:

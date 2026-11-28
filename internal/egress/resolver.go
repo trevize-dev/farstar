@@ -61,8 +61,12 @@ type CachedResolver struct {
 	ttl   time.Duration
 	now   func() time.Time
 
-	mu      sync.Mutex
-	entries map[Sandbox]cacheEntry
+	mu       sync.Mutex
+	entries  map[Sandbox]cacheEntry
+	inflight map[Sandbox]*resolveCall
+	// epoch counts Forget and ForgetAll calls. A lookup that started
+	// before one does not store its answer: it may predate a revocation.
+	epoch uint64
 }
 
 type cacheEntry struct {
@@ -70,50 +74,101 @@ type cacheEntry struct {
 	expires time.Time
 }
 
+// resolveCall is a lookup in flight, shared by everyone asking for the same
+// sandbox meanwhile.
+type resolveCall struct {
+	done  chan struct{}
+	grant *Grant
+	err   error
+}
+
 // NewCachedResolver wraps inner so that each sandbox's grant is fetched at
 // most once per ttl. "No grant" answers are cached for the shorter of ttl
-// and five seconds; other errors are never cached.
+// and five seconds; other errors are never cached. Concurrent misses for the
+// same sandbox share one lookup. A ttl of zero or less turns caching off.
 //
 // The ttl is the revocation delay: a revoked grant keeps working for up to
 // ttl after inner stops returning it. Seconds, not minutes, is the intended
 // range. Because the same *Grant is handed out until it expires, its CA's
 // leaf-certificate cache is reused across requests.
 func NewCachedResolver(inner GrantResolver, ttl time.Duration) *CachedResolver {
-	return &CachedResolver{inner: inner, ttl: ttl, now: time.Now, entries: map[Sandbox]cacheEntry{}}
+	return &CachedResolver{inner: inner, ttl: ttl, now: time.Now, entries: map[Sandbox]cacheEntry{}, inflight: map[Sandbox]*resolveCall{}}
 }
 
 // Resolve implements GrantResolver.
 func (c *CachedResolver) Resolve(ctx context.Context, sandbox Sandbox) (*Grant, error) {
-	now := c.now()
-	c.mu.Lock()
-	e, ok := c.entries[sandbox]
-	c.mu.Unlock()
-	if ok && now.Before(e.expires) {
-		if e.grant == nil {
-			return nil, ErrNoGrant
-		}
-		return e.grant, nil
+	if c.ttl <= 0 {
+		return c.fetch(ctx, sandbox)
 	}
+	for {
+		c.mu.Lock()
+		if e, ok := c.entries[sandbox]; ok && c.now().Before(e.expires) {
+			c.mu.Unlock()
+			if e.grant == nil {
+				return nil, ErrNoGrant
+			}
+			return e.grant, nil
+		}
+		if call, ok := c.inflight[sandbox]; ok {
+			c.mu.Unlock()
+			select {
+			case <-call.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			// The leader's own cancellation is not an answer for us.
+			if call.err != nil && ctx.Err() == nil && (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) {
+				continue
+			}
+			return call.grant, call.err
+		}
+		call := &resolveCall{done: make(chan struct{})}
+		c.inflight[sandbox] = call
+		epoch := c.epoch
+		c.mu.Unlock()
+
+		call.grant, call.err = c.fetch(ctx, sandbox)
+		now := c.now()
+		c.mu.Lock()
+		if c.inflight[sandbox] == call {
+			delete(c.inflight, sandbox)
+		}
+		if c.epoch == epoch {
+			switch {
+			case call.err == nil:
+				c.store(sandbox, cacheEntry{grant: call.grant, expires: now.Add(c.ttl)}, now)
+			case errors.Is(call.err, ErrNoGrant):
+				c.store(sandbox, cacheEntry{expires: now.Add(min(c.ttl, negativeCacheTTL))}, now)
+			}
+		}
+		c.mu.Unlock()
+		close(call.done)
+		return call.grant, call.err
+	}
+}
+
+func (c *CachedResolver) fetch(ctx context.Context, sandbox Sandbox) (*Grant, error) {
 	g, err := c.inner.Resolve(ctx, sandbox)
 	switch {
-	case errors.Is(err, ErrNoGrant):
-		c.store(sandbox, cacheEntry{expires: now.Add(min(c.ttl, negativeCacheTTL))}, now)
-		return nil, err
 	case err != nil:
 		return nil, err
 	case g == nil:
 		return nil, errors.New("egress: resolver returned neither a grant nor an error")
 	}
-	c.store(sandbox, cacheEntry{grant: g, expires: now.Add(c.ttl)}, now)
 	return g, nil
 }
 
 // Forget drops the cached answer for a sandbox, so the next Resolve asks the
-// inner resolver. Call it when a grant is revoked in the same process.
+// inner resolver. Call it when a grant is revoked in the same process. A
+// lookup already in flight does not put its possibly stale answer back.
 func (c *CachedResolver) Forget(sandbox Sandbox) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.epoch++
 	delete(c.entries, sandbox)
+	// Callers waiting on a lookup that started before the revocation get
+	// a fresh one of their own.
+	delete(c.inflight, sandbox)
 }
 
 // ForgetAll drops every cached answer. A control plane in the same process
@@ -122,12 +177,13 @@ func (c *CachedResolver) Forget(sandbox Sandbox) {
 func (c *CachedResolver) ForgetAll() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.epoch++
 	clear(c.entries)
+	clear(c.inflight)
 }
 
+// store adds an entry, keeping the cache bounded. The caller holds c.mu.
 func (c *CachedResolver) store(sandbox Sandbox, e cacheEntry, now time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if _, exists := c.entries[sandbox]; !exists && len(c.entries) >= maxCachedGrants {
 		for k, old := range c.entries {
 			if !now.Before(old.expires) {

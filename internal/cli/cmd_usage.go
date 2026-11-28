@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -48,7 +49,7 @@ func parseSince(s string) (time.Duration, error) {
 	var d time.Duration
 	if unit != 0 {
 		n, err := strconv.ParseFloat(s[:len(s)-1], 64)
-		if err != nil || n > float64(1<<62)/float64(unit) {
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n > float64(1<<62)/float64(unit) {
 			return 0, usagef("--since %q is not a length of time such as 30d, 2w or 36h", s)
 		}
 		d = time.Duration(n * float64(unit))

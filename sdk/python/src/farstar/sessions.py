@@ -31,6 +31,7 @@ from ._wire import (
     get_strs,
     get_timestamp,
     optional_duration_to_proto,
+    require_object,
 )
 from .types import (
     Resources,
@@ -364,7 +365,7 @@ def _token(obj: JSONObject) -> SandboxToken:
 def _created(obj: JSONObject) -> CreatedSession:
     created = get_object(obj, "createdSandbox")
     return CreatedSession(
-        session=session_from_json(get_object(obj, "session") or {}),
+        session=session_from_json(require_object(obj, "session")),
         created_sandbox_id=None if created is None else get_str(created, "id"),
         token=_token(obj),
     )
@@ -372,7 +373,7 @@ def _created(obj: JSONObject) -> CreatedSession:
 
 def _resumed(obj: JSONObject) -> ResumedSession:
     return ResumedSession(
-        session=session_from_json(get_object(obj, "session") or {}),
+        session=session_from_json(require_object(obj, "session")),
         started=get_bool(obj, "started"),
         token=_token(obj),
     )
@@ -461,7 +462,7 @@ class Sessions:
     def get(self, id_or_name: str) -> Session:
         """By ID, or by the name of a session that has not ended."""
         reply = self._control.call(SESSION_SERVICE, "GetSession", {"id": id_or_name})
-        return session_from_json(get_object(reply, "session") or {})
+        return session_from_json(require_object(reply, "session"))
 
     def list(self, *, include_ended: bool = False, repo: str = "", tool: str = "") -> List[Session]:
         reply = self._control.call(
@@ -489,7 +490,7 @@ class Sessions:
             base_commit=base_commit,
         )
         reply = self._control.call(SESSION_SERVICE, "UpdateSession", request)
-        return session_from_json(get_object(reply, "session") or {})
+        return session_from_json(require_object(reply, "session"))
 
     def resume(self, id_or_name: str) -> ResumedSession:
         """Starts the session's sandbox when it is stopped; returns a token for it."""
@@ -499,7 +500,7 @@ class Sessions:
         """Ends the session and deletes its sandbox unless ``keep_sandbox``."""
         request = _compact({"id": id_or_name, "keepSandbox": keep_sandbox})
         reply = self._control.call(SESSION_SERVICE, "EndSession", request)
-        return session_from_json(get_object(reply, "session") or {})
+        return session_from_json(require_object(reply, "session"))
 
 
 class Environments:
@@ -542,11 +543,11 @@ class Environments:
             build_duration=build_duration,
         )
         reply = self._control.call(ENVIRONMENT_SERVICE, "PutEnvironment", request)
-        return environment_from_json(get_object(reply, "environment") or {})
+        return environment_from_json(require_object(reply, "environment"))
 
     def get(self, name: str) -> Environment:
         reply = self._control.call(ENVIRONMENT_SERVICE, "GetEnvironment", {"name": name})
-        return environment_from_json(get_object(reply, "environment") or {})
+        return environment_from_json(require_object(reply, "environment"))
 
     def list(self, *, repo: str = "") -> List[Environment]:
         reply = self._control.call(
@@ -598,7 +599,7 @@ class AsyncSessions:
 
     async def get(self, id_or_name: str) -> Session:
         reply = await self._control.call(SESSION_SERVICE, "GetSession", {"id": id_or_name})
-        return session_from_json(get_object(reply, "session") or {})
+        return session_from_json(require_object(reply, "session"))
 
     async def list(
         self, *, include_ended: bool = False, repo: str = "", tool: str = ""
@@ -627,7 +628,7 @@ class AsyncSessions:
             base_commit=base_commit,
         )
         reply = await self._control.call(SESSION_SERVICE, "UpdateSession", request)
-        return session_from_json(get_object(reply, "session") or {})
+        return session_from_json(require_object(reply, "session"))
 
     async def resume(self, id_or_name: str) -> ResumedSession:
         return _resumed(
@@ -637,7 +638,7 @@ class AsyncSessions:
     async def end(self, id_or_name: str, *, keep_sandbox: bool = False) -> Session:
         request = _compact({"id": id_or_name, "keepSandbox": keep_sandbox})
         reply = await self._control.call(SESSION_SERVICE, "EndSession", request)
-        return session_from_json(get_object(reply, "session") or {})
+        return session_from_json(require_object(reply, "session"))
 
 
 class AsyncEnvironments:
@@ -679,11 +680,11 @@ class AsyncEnvironments:
             build_duration=build_duration,
         )
         reply = await self._control.call(ENVIRONMENT_SERVICE, "PutEnvironment", request)
-        return environment_from_json(get_object(reply, "environment") or {})
+        return environment_from_json(require_object(reply, "environment"))
 
     async def get(self, name: str) -> Environment:
         reply = await self._control.call(ENVIRONMENT_SERVICE, "GetEnvironment", {"name": name})
-        return environment_from_json(get_object(reply, "environment") or {})
+        return environment_from_json(require_object(reply, "environment"))
 
     async def list(self, *, repo: str = "") -> List[Environment]:
         reply = await self._control.call(

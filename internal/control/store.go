@@ -88,14 +88,19 @@ type connectionRow struct {
 	BreakerOpenedAt *time.Time
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+	// AuthKind is authStatic or authOAuth (oauth.go).
+	AuthKind string
+	// NeedsSignIn is set when the provider refused the connection's
+	// refresh token.
+	NeedsSignIn bool
 }
 
-const connectionCols = `id, tenant_id, name, provider, priority, credentials, breaker_failures, breaker_opened_at, created_at, updated_at`
+const connectionCols = `id, tenant_id, name, provider, priority, credentials, breaker_failures, breaker_opened_at, created_at, updated_at, auth_kind, needs_sign_in`
 
 func scanConnection(row pgx.Row) (connectionRow, error) {
 	var c connectionRow
 	err := row.Scan(&c.ID, &c.TenantID, &c.Name, &c.Provider, &c.Priority, &c.Credentials,
-		&c.BreakerFailures, &c.BreakerOpenedAt, &c.CreatedAt, &c.UpdatedAt)
+		&c.BreakerFailures, &c.BreakerOpenedAt, &c.CreatedAt, &c.UpdatedAt, &c.AuthKind, &c.NeedsSignIn)
 	return c, noRows(err)
 }
 
@@ -124,14 +129,28 @@ func (st *store) connection(ctx context.Context, tenant, idOrName string) (conne
 }
 
 // updateConnection changes the priority and/or the sealed credentials.
+// New static credentials turn an OAuth connection into a static one: its
+// tokens are dropped.
 func (st *store) updateConnection(ctx context.Context, tenant, id string, priority *int32, credentials []byte) (connectionRow, error) {
-	return scanConnection(st.db.QueryRow(ctx, `
-		UPDATE connections
-		SET priority = COALESCE($3, priority),
-		    credentials = COALESCE($4, credentials),
-		    updated_at = now()
-		WHERE tenant_id = $1 AND id = $2
-		RETURNING `+connectionCols, tenant, id, priority, credentials))
+	var out connectionRow
+	err := st.tx(ctx, func(tx pgx.Tx) error {
+		var err error
+		out, err = scanConnection(tx.QueryRow(ctx, `
+			UPDATE connections
+			SET priority = COALESCE($3, priority),
+			    credentials = COALESCE($4, credentials),
+			    auth_kind = CASE WHEN $4::bytea IS NULL THEN auth_kind ELSE 'static' END,
+			    needs_sign_in = CASE WHEN $4::bytea IS NULL THEN needs_sign_in ELSE false END,
+			    updated_at = now()
+			WHERE tenant_id = $1 AND id = $2
+			RETURNING `+connectionCols, tenant, id, priority, credentials))
+		if err != nil || credentials == nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM connection_oauth WHERE tenant_id = $1 AND connection_id = $2`, tenant, id)
+		return err
+	})
+	return out, err
 }
 
 // errInUse means the row is still referenced by live data.

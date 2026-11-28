@@ -1,5 +1,5 @@
 import { isObject, parseJson, toBytes } from "./encoding.js";
-import { FarstarError } from "./errors.js";
+import { FarstarError, messageOf } from "./errors.js";
 import type { RelayClient } from "./relay.js";
 
 export interface TerminalOptions {
@@ -16,6 +16,19 @@ export interface TerminalOptions {
 type DataListener = (data: Uint8Array) => void;
 type ExitListener = (exitCode: number | null) => void;
 
+/** Input is split so no WebSocket message exceeds the agent's 1 MiB frame limit. */
+export const WRITE_CHUNK = 256 * 1024;
+
+/** Output kept for a late `onData` listener; older output is dropped beyond this. */
+export const MAX_BACKLOG = 1024 * 1024;
+
+/** Checks a terminal size: the agent takes 16-bit columns and rows. */
+function checkSize(name: string, value: number): void {
+  if (!Number.isInteger(value) || value < 1 || value > 65535) {
+    throw new FarstarError("invalid_argument", `Invalid ${name}: ${value}. Use a whole number from 1 to 65535.`);
+  }
+}
+
 /**
  * An interactive terminal in a sandbox, over a WebSocket.
  *
@@ -27,6 +40,7 @@ export class Terminal {
   private readonly dataListeners = new Set<DataListener>();
   private readonly exitListeners = new Set<ExitListener>();
   private backlog: Uint8Array[] = [];
+  private backlogBytes = 0;
   private exitCode: number | null = null;
   private ended = false;
   /** Keeps messages in arrival order when a runtime delivers binary frames as Blobs. */
@@ -36,14 +50,18 @@ export class Terminal {
   constructor(private readonly socket: WebSocket) {
     socket.addEventListener("message", (event: MessageEvent<unknown>) => {
       const data = event.data;
-      this.queue = this.queue.then(async () => {
-        if (typeof data === "string") this.control(data);
-        else if (data instanceof ArrayBuffer) this.emit(new Uint8Array(data));
-        else if (data instanceof Blob) this.emit(new Uint8Array(await data.arrayBuffer()));
-      });
+      this.queue = this.queue
+        .then(async () => {
+          if (typeof data === "string") this.control(data);
+          else if (data instanceof ArrayBuffer) this.emit(new Uint8Array(data));
+          else if (data instanceof Blob) this.emit(new Uint8Array(await data.arrayBuffer()));
+        })
+        // A Blob that cannot be read or a listener that throws must not
+        // break the chain: every later message, and the exit, still runs.
+        .catch(reportListenerError);
     });
     socket.addEventListener("close", () => {
-      this.queue = this.queue.then(() => this.end());
+      this.queue = this.queue.then(() => this.end()).catch(reportListenerError);
     });
   }
 
@@ -52,12 +70,18 @@ export class Terminal {
     if (this.socket.readyState !== WebSocket.OPEN) {
       throw new FarstarError("failed_precondition", "The terminal is closed.");
     }
-    // Text frames are control messages, so input always goes as binary.
-    this.socket.send(new Uint8Array(toBytes(data)));
+    // Text frames are control messages, so input always goes as binary,
+    // split so no frame exceeds the agent's limit.
+    const bytes = toBytes(data);
+    for (let i = 0; i < bytes.length; i += WRITE_CHUNK) {
+      this.socket.send(bytes.slice(i, i + WRITE_CHUNK));
+    }
   }
 
   /** Tells the terminal its new size. */
   resize(cols: number, rows: number): void {
+    checkSize("cols", cols);
+    checkSize("rows", rows);
     if (this.socket.readyState !== WebSocket.OPEN) return;
     this.socket.send(JSON.stringify({ resize: { cols, rows } }));
   }
@@ -67,6 +91,7 @@ export class Terminal {
     this.dataListeners.add(listener);
     const backlog = this.backlog;
     this.backlog = [];
+    this.backlogBytes = 0;
     for (const chunk of backlog) listener(chunk);
     return () => {
       this.dataListeners.delete(listener);
@@ -106,7 +131,13 @@ export class Terminal {
 
   private emit(chunk: Uint8Array): void {
     if (this.dataListeners.size === 0) {
+      // Keep only the newest output, so a terminal nobody listens to
+      // cannot grow without bound.
       this.backlog.push(chunk);
+      this.backlogBytes += chunk.length;
+      while (this.backlogBytes > MAX_BACKLOG && this.backlog.length > 1) {
+        this.backlogBytes -= this.backlog.shift()?.length ?? 0;
+      }
       return;
     }
     for (const listener of this.dataListeners) listener(chunk);
@@ -125,22 +156,25 @@ export class Terminal {
   }
 }
 
-/** Opens a terminal: connects, sends the start message, and resolves once the socket is open. */
-export async function openTerminal(relay: RelayClient, options: TerminalOptions = {}): Promise<Terminal> {
-  if (typeof WebSocket === "undefined") {
-    throw new FarstarError(
-      "unimplemented",
-      "This runtime has no global WebSocket. Terminals need Node.js 22 or newer, Bun, Deno or a browser.",
+/** Reports an error thrown by a listener without letting it break the terminal. */
+function reportListenerError(err: unknown): void {
+  queueMicrotask(() => {
+    throw err;
+  });
+}
+
+/** Connects the socket and resolves once it is open; rejects when it fails or closes first. */
+function connect(url: string): Promise<WebSocket> {
+  let socket: WebSocket;
+  try {
+    socket = new WebSocket(url);
+  } catch (err) {
+    return Promise.reject(
+      new FarstarError("invalid_argument", `Invalid terminal URL for this sandbox: ${messageOf(err)}`, { cause: err }),
     );
   }
-  // Browsers cannot set headers on a WebSocket, so the token goes in the query.
-  const token = await relay.token();
-  const url = `${relay.baseUrl().replace(/^http/, "ws")}/agent/v1/pty?${new URLSearchParams({ token }).toString()}`;
-  const socket = new WebSocket(url);
   socket.binaryType = "arraybuffer";
-  const terminal = new Terminal(socket);
-
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<WebSocket>((resolve, reject) => {
     const fail = (): void => {
       cleanup();
       reject(
@@ -152,7 +186,7 @@ export async function openTerminal(relay: RelayClient, options: TerminalOptions 
     };
     const open = (): void => {
       cleanup();
-      resolve();
+      resolve(socket);
     };
     const cleanup = (): void => {
       socket.removeEventListener("open", open);
@@ -163,6 +197,35 @@ export async function openTerminal(relay: RelayClient, options: TerminalOptions 
     socket.addEventListener("error", fail);
     socket.addEventListener("close", fail);
   });
+}
+
+/** Opens a terminal: connects, sends the start message, and resolves once the socket is open. */
+export async function openTerminal(relay: RelayClient, options: TerminalOptions = {}): Promise<Terminal> {
+  if (typeof WebSocket === "undefined") {
+    throw new FarstarError(
+      "unimplemented",
+      "This runtime has no global WebSocket. Terminals need Node.js 22 or newer, Bun, Deno or a browser.",
+    );
+  }
+  if (options.cols !== undefined) checkSize("cols", options.cols);
+  if (options.rows !== undefined) checkSize("rows", options.rows);
+
+  // Browsers cannot set headers on a WebSocket, so the token goes in the
+  // query; the relay strips it before the request reaches the sandbox.
+  const urlFor = (token: string): string =>
+    `${relay.baseUrl().replace(/^http/, "ws")}/agent/v1/pty?${new URLSearchParams({ token }).toString()}`;
+  const token = await relay.token();
+  let socket: WebSocket;
+  try {
+    socket = await connect(urlFor(token));
+  } catch (err) {
+    // A WebSocket does not expose the HTTP status of a refused upgrade, so
+    // an expired or revoked token looks like any other failure. Retry once
+    // with a fresh token when the client can mint one.
+    if (!(err instanceof FarstarError) || err.code !== "unavailable" || !relay.canRefresh) throw err;
+    socket = await connect(urlFor(await relay.token(token)));
+  }
+  const terminal = new Terminal(socket);
 
   const start: TerminalOptions = {};
   if (options.cmd !== undefined) start.cmd = options.cmd;
@@ -170,6 +233,11 @@ export async function openTerminal(relay: RelayClient, options: TerminalOptions 
   if (options.env !== undefined) start.env = options.env;
   if (options.cols !== undefined) start.cols = options.cols;
   if (options.rows !== undefined) start.rows = options.rows;
-  socket.send(JSON.stringify(start));
+  try {
+    socket.send(JSON.stringify(start));
+  } catch (err) {
+    socket.close();
+    throw new FarstarError("unavailable", `Could not start the terminal: ${messageOf(err)}`, { cause: err });
+  }
   return terminal;
 }

@@ -368,19 +368,22 @@ func (b *fakeBackend) Exec(_ context.Context, id string, cmd []string, opts prov
 			return provider.ExecResult{ExitCode: 1, Stderr: []byte("no such file")}, nil
 		}
 		return provider.ExecResult{Stdout: data}, nil
-	case opts.Detach && opts.Env["FARSTAR_TOKEN"] != "":
-		if b.noAgent {
+	case opts.Detach && opts.Env["FARSTAR_TOKEN_FILE"] != "":
+		// Like the agent: read the token file and delete it.
+		tok := string(sb.files[opts.Env["FARSTAR_TOKEN_FILE"]])
+		delete(sb.files, opts.Env["FARSTAR_TOKEN_FILE"])
+		if b.noAgent || tok == "" {
 			return provider.ExecResult{}, nil
 		}
 		if sb.stopAgent != nil {
 			sb.stopAgent()
 		}
 		b.starts++
-		sb.agentToken = opts.Env["FARSTAR_TOKEN"]
+		sb.agentToken = tok
 		ctx, cancel := context.WithCancel(context.Background())
 		sb.stopAgent = cancel
 		cfg := agent.Config{
-			RelayURL: opts.Env["FARSTAR_RELAY_URL"], Token: opts.Env["FARSTAR_TOKEN"], Version: "test",
+			RelayURL: opts.Env["FARSTAR_RELAY_URL"], Token: tok, Version: "test",
 			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		}
 		b.agents.Go(func() { _ = agent.Run(ctx, cfg) })
@@ -533,6 +536,39 @@ type testEnv struct {
 	dbURL   string
 	encKey  []byte
 	agentFS string
+	relayRL *relay.Relay
+	policy  *latePolicy
+}
+
+// latePolicy is a relay.TenantPolicy bound after the relay is built.
+type latePolicy struct {
+	mu sync.RWMutex
+	p  relay.TenantPolicy
+}
+
+func (l *latePolicy) set(p relay.TenantPolicy) {
+	l.mu.Lock()
+	l.p = p
+	l.mu.Unlock()
+}
+
+func (l *latePolicy) CheckTenant(ctx context.Context, tenant string) error {
+	l.mu.RLock()
+	p := l.p
+	l.mu.RUnlock()
+	if p == nil {
+		return nil
+	}
+	return p.CheckTenant(ctx, tenant)
+}
+
+func (l *latePolicy) CountTraffic(tenant string, n int64) {
+	l.mu.RLock()
+	p := l.p
+	l.mu.RUnlock()
+	if p != nil {
+		p.CountTraffic(tenant, n)
+	}
 }
 
 type envOption func(cfg *Config)
@@ -558,10 +594,17 @@ func newEnv(t *testing.T, opts ...envOption) *testEnv {
 	if e.pub, e.priv, err = ed25519.GenerateKey(nil); err != nil {
 		t.Fatal(err)
 	}
-	e.relay = httptest.NewServer(relay.New(relay.Config{
+	// The relay asks the control plane's tenant gate, as it does in one
+	// process, so every test runs with tenant checks and traffic counting.
+	e.policy = &latePolicy{}
+	e.relayRL = relay.New(relay.Config{
 		PublicKey: e.pub, PreviewDomain: "preview.test",
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}))
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Tenants: e.policy,
+		// Suspension tests wait for the relay to close tunnels.
+		TenantCheckEvery: 100 * time.Millisecond,
+	})
+	e.relay = httptest.NewServer(e.relayRL)
 	t.Cleanup(e.relay.Close)
 
 	e.agentFS = t.TempDir()
@@ -571,6 +614,7 @@ func newEnv(t *testing.T, opts ...envOption) *testEnv {
 		}
 	}
 	e.s = e.newServer(opts...)
+	e.policy.set(e.s.TenantGate().RelayPolicy())
 	e.api = httptest.NewServer(e.s.Handler())
 	t.Cleanup(e.api.Close)
 	return e

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -95,7 +96,7 @@ func openLocalRepo(ctx context.Context, dir string) (*localRepo, error) {
 		}
 		return nil, &cliError{
 			code: "failed_precondition",
-			msg:  "farstar opencode must be run inside a git repository",
+			msg:  "this command must be run inside a git repository",
 			hint: "change to your project directory, or run 'git init' and commit first",
 			exit: exitError,
 		}
@@ -282,8 +283,19 @@ func (r *localRepo) writeBundleSince(ctx context.Context, snap *repoSnapshot, w 
 	return nil
 }
 
+// objectIDPattern is a full SHA-1 or SHA-256 object name. Commit IDs read
+// from the sandbox are untrusted: anything else could be an option or a
+// revision expression to the local git.
+var objectIDPattern = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+// validObjectID reports whether id is a full object name.
+func validObjectID(id string) bool { return objectIDPattern.MatchString(id) }
+
 // hasCommit reports whether the repository holds a commit.
 func (r *localRepo) hasCommit(ctx context.Context, id string) bool {
+	if !validObjectID(id) {
+		return false
+	}
 	_, err := r.git(ctx, nil, "cat-file", "-e", id+"^{commit}")
 	return err == nil
 }
@@ -297,7 +309,7 @@ func (r *localRepo) branchCommit(ctx context.Context, branch string) string {
 // onFarstarBranch reports whether a commit is already on one of the local
 // branches that hold sandbox work.
 func (r *localRepo) onFarstarBranch(ctx context.Context, id string) bool {
-	if !r.hasCommit(ctx, id) {
+	if !r.hasCommit(ctx, id) { // also checks that id is an object name
 		return false
 	}
 	out, err := r.git(ctx, nil, "branch", "--list", "farstar/*", "--contains", id)
@@ -314,18 +326,30 @@ const maxBranchSuffix = 50
 // and the commit descends from it. Otherwise, and when the branch is checked
 // out, the next free name with a numeric suffix is used. The working tree,
 // the index and the current branch are left alone.
+//
+// The bundle comes from the sandbox, so what it brings is checked: the
+// branch must end up at want, or it is put back as it was and the fetch
+// fails.
 func (r *localRepo) fetchBundle(ctx context.Context, bundle, branch, want string) (string, error) {
+	if !validObjectID(want) {
+		return "", fmt.Errorf("the sandbox reported %q as its commit, which is not a commit ID", want)
+	}
 	var lastErr error
 	for i := 1; i <= maxBranchSuffix; i++ {
 		name := branch
 		if i > 1 {
 			name = branch + "-" + strconv.Itoa(i)
 		}
-		if r.branchCommit(ctx, name) == want {
+		before := r.branchCommit(ctx, name)
+		if before == want {
 			return name, nil // already there from an earlier run
 		}
 		_, err := r.git(ctx, nil, "fetch", "--quiet", "--no-tags", bundle, sandboxRefOut+":refs/heads/"+name)
 		if err == nil {
+			if got := r.branchCommit(ctx, name); got != want {
+				r.restoreBranch(ctx, name, before)
+				return "", fmt.Errorf("the bundle from the sandbox holds commit %.12s, not the reported %.12s; branch %s was left as it was", got, want, name)
+			}
 			return name, nil
 		}
 		if ctx.Err() != nil {
@@ -338,6 +362,18 @@ func (r *localRepo) fetchBundle(ctx context.Context, bundle, branch, want string
 		}
 	}
 	return "", lastErr
+}
+
+// restoreBranch puts a branch back at commit old, or deletes it when it did
+// not exist before. Best effort: it only undoes a fetch that brought the
+// wrong commit.
+func (r *localRepo) restoreBranch(ctx context.Context, name, old string) {
+	ref := "refs/heads/" + name
+	if old == "" {
+		_, _ = r.git(ctx, nil, "update-ref", "-d", ref)
+		return
+	}
+	_, _ = r.git(ctx, nil, "update-ref", ref, old)
 }
 
 // lastLines returns the last n non-empty lines of s, joined with "; ".
@@ -363,4 +399,12 @@ func keyValueLines(s string) map[string]string {
 		}
 	}
 	return out
+}
+
+// truncate shortens s to at most n bytes for an error message.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
 }

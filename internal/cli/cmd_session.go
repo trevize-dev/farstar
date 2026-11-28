@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -67,13 +69,16 @@ With --json the terminal output is collected and printed as one object
 		{
 			name:  "cp",
 			args:  "SRC DST",
-			short: "Copy a file to or from a sandbox",
+			short: "Copy a file or directory to or from a sandbox",
 			long: `One of SRC and DST is ID:/absolute/path, the other is a local path. A local
 path of "-" means stdin (upload) or stdout (download). Parent directories are
 created. Uploads keep the local file's permission bits.
 
-Only single files are supported; directories are not supported yet. To move a
-directory, tar it and extract it with 'farstar exec'.
+A directory is copied with everything in it, like cp -r: when DST is an
+existing directory (or ends in "/"), the copy goes inside it under the
+source's name; otherwise DST becomes the copy. Regular files, directories
+and symbolic links are copied. Directory copies need tar in the sandbox
+image. A download never writes outside DST.
 
 A local file whose name contains a colon must be written as ./name.`,
 			example: "farstar cp ./build.tar.gz sbx4k2m9q:/tmp/build.tar.gz\nfarstar cp sbx4k2m9q:/app/coverage.xml ./coverage.xml",
@@ -146,6 +151,13 @@ func (a *app) openSession(ctx context.Context, id string, scopes ...string) (*se
 	relay := strings.TrimRight(sb.GetRelayUrl(), "/")
 	if relay == "" {
 		return nil, failf("failed_precondition", "sandbox %s has no relay URL", id)
+	}
+	if ru, err := url.Parse(relay); err != nil || (ru.Scheme != "http" && ru.Scheme != "https") || ru.Host == "" ||
+		ru.User != nil || ru.RawQuery != "" || ru.Fragment != "" {
+		return nil, failf("failed_precondition", "sandbox %s has an unusable relay URL %q", id, relay)
+	}
+	if plainHTTPRemote(relay) {
+		a.warnOnce("relay:"+relay, "the relay %s is plain http: sandbox tokens and traffic travel unencrypted", relay)
 	}
 	return &session{a: a, sandbox: sb, relay: relay, scopes: scopes}, nil
 }
@@ -345,8 +357,6 @@ func (s *session) execStream(ctx context.Context, req agentapi.ExecRequest, stdo
 // cp
 // ---------------------------------------------------------------------------
 
-const directoriesUnsupported = "directories are not supported yet: copy single files, or tar the directory and extract it with 'farstar exec'"
-
 // remotePath is the ID:/path side of a copy.
 type remotePath struct {
 	id   string
@@ -443,7 +453,8 @@ func (a *app) upload(ctx context.Context, local string, dst remotePath) (cpResul
 			return cpResult{}, err
 		}
 		if st.IsDir() {
-			return cpResult{}, failf("unimplemented", "%s is a directory; %s", local, directoriesUnsupported)
+			f.Close()
+			return a.uploadDir(ctx, local, dst)
 		}
 		mode = st.Mode().Perm()
 		if strings.HasSuffix(dst.path, "/") {
@@ -467,44 +478,67 @@ func (a *app) upload(ctx context.Context, local string, dst remotePath) (cpResul
 	return cpResult{Source: local, Destination: dst.id + ":" + dst.path, Bytes: cr.n}, nil
 }
 
-// download streams a sandbox file to a local path. agentapi.Client.ReadFile
-// buffers the whole file in memory, so the request is made directly.
-func (a *app) download(ctx context.Context, src remotePath, local string) (cpResult, error) {
-	toStdout := local == "-"
-	if toStdout && a.json {
-		return cpResult{}, usagef("--json cannot be combined with writing the file to stdout")
-	}
-	if !toStdout {
-		if st, err := os.Stat(local); (err == nil && st.IsDir()) || strings.HasSuffix(local, string(filepath.Separator)) {
-			local = filepath.Join(local, path.Base(src.path))
-		}
-	}
-	sess, err := a.openSession(ctx, src.id, scopeFiles)
+// getFile starts a download of a sandbox file. agentapi.Client.ReadFile
+// buffers the whole file in memory, so the request is made directly. A
+// directory is reported as errRemoteDir.
+func (s *session) getFile(ctx context.Context, p string) (*http.Response, error) {
+	tok, err := s.token(ctx)
 	if err != nil {
-		return cpResult{}, err
+		return nil, err
 	}
-	tok, err := sess.token(ctx)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.agentURL("/v1/files", url.Values{"path": {p}}), nil)
 	if err != nil {
-		return cpResult{}, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sess.agentURL("/v1/files", url.Values{"path": {src.path}}), nil)
-	if err != nil {
-		return cpResult{}, err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
-	resp, err := a.http.Do(req)
+	resp, err := s.a.http.Do(req)
 	if err != nil {
-		return cpResult{}, err
+		return nil, err
 	}
 	if resp.StatusCode >= 300 {
 		err := relayError(resp)
 		var se *agentapi.StatusError
 		if errors.As(err, &se) && se.Code == http.StatusBadRequest && strings.Contains(se.Message, "is a directory") {
-			return cpResult{}, failf("unimplemented", "%s:%s is a directory; %s", src.id, src.path, directoriesUnsupported)
+			return nil, errRemoteDir
 		}
+		return nil, err
+	}
+	return resp, nil
+}
+
+// download streams a sandbox file to a local path, or copies a sandbox
+// directory with downloadDir.
+func (a *app) download(ctx context.Context, src remotePath, local string) (cpResult, error) {
+	toStdout := local == "-"
+	if toStdout && a.json {
+		return cpResult{}, usagef("--json cannot be combined with writing the file to stdout")
+	}
+	sess, err := a.openSession(ctx, src.id, scopeFiles)
+	if err != nil {
+		return cpResult{}, err
+	}
+	resp, err := sess.getFile(ctx, src.path)
+	if errors.Is(err, errRemoteDir) {
+		if toStdout {
+			return cpResult{}, usagef("%s:%s is a directory and cannot be written to stdout", src.id, src.path)
+		}
+		return a.downloadDir(ctx, src, local)
+	}
+	if err != nil {
 		return cpResult{}, err
 	}
 	defer resp.Body.Close()
+	if !toStdout {
+		if st, err := os.Stat(local); (err == nil && st.IsDir()) || strings.HasSuffix(local, string(filepath.Separator)) {
+			// Name the file after the sandbox path, cleaned first: a path
+			// such as "/x/.." must not become ".." here.
+			name := path.Base(path.Clean(src.path))
+			if name == "/" || name == "." || name == ".." {
+				return cpResult{}, usagef("cannot name a local file after %q: give the destination file name", src.path)
+			}
+			local = filepath.Join(local, name)
+		}
+	}
 
 	res := cpResult{Source: src.id + ":" + src.path, Destination: local}
 	if toStdout {
@@ -545,6 +579,32 @@ func (a *app) download(ctx context.Context, src remotePath, local string) (cpRes
 
 // openBrowser opens a URL in the user's browser. Tests replace it.
 var openBrowser = defaultOpenBrowser
+
+// sandboxIDPattern is the shape of a Farstar sandbox ID (see the relay).
+var sandboxIDPattern = regexp.MustCompile(`^[a-z0-9]{6,40}$`)
+
+var hostLabelPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// validPreviewHost reports whether s is a DNS name, optionally with a port,
+// and nothing else: no userinfo, path, query or fragment.
+func validPreviewHost(s string) bool {
+	host := s
+	if h, port, err := net.SplitHostPort(s); err == nil {
+		if _, perr := parsePort(port, false); perr != nil {
+			return false
+		}
+		host = h
+	}
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(strings.ToLower(host), ".") {
+		if !hostLabelPattern.MatchString(label) {
+			return false
+		}
+	}
+	return true
+}
 
 type previewResult struct {
 	URL       string `json:"url"`
@@ -603,6 +663,14 @@ func runPreview(ctx context.Context, a *app, c *command, args []string) error {
 		return err
 	}
 	domain := strings.Trim(sess.sandbox.GetPreviewDomain(), ".")
+	if domain != "" && !validPreviewHost(domain) {
+		// The domain comes from the server and becomes the host of a link
+		// that carries a token: refuse anything that could move it.
+		return failf("failed_precondition", "the server reports an unusable preview domain %q", truncate(domain, 80))
+	}
+	if !sandboxIDPattern.MatchString(sess.id()) {
+		return failf("failed_precondition", "the sandbox ID %q cannot be part of a preview host name", truncate(sess.id(), 80))
+	}
 	if domain == "" {
 		return &cliError{
 			code: "failed_precondition",

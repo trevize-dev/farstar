@@ -23,6 +23,8 @@ export interface RoleHostname {
   readonly id: string
   /** The hostname. A leading `*.` makes it a wildcard. */
   readonly name: string
+  /** Zone of this hostname, when it is not the role's. */
+  readonly zoneId?: Input<string>
 }
 
 export interface RoleSpec {
@@ -49,6 +51,14 @@ export interface RoleSpec {
    * private network. Set only when the role runs more than one Machine.
    */
   readonly peerDnsEnv?: string
+  /**
+   * Secret the replicas share, stored only when `peerDnsEnv` is set (more
+   * than one Machine), so a single-Machine stage never needs its value.
+   */
+  readonly peerKey?: {
+    readonly env: string
+    readonly value: Input<Redacted.Redacted<string> | string>
+  }
   readonly hostnames: readonly [RoleHostname, ...RoleHostname[]]
   readonly sizing: RoleSizing
   /** Cloudflare zone the hostnames are published in. */
@@ -195,7 +205,7 @@ export const deployRole = Effect.fn(function* (spec: RoleSpec) {
       id: `${id}${hostname.id}`,
       hostname: hostname.name,
       app,
-      zoneId: spec.zoneId,
+      zoneId: hostname.zoneId ?? spec.zoneId,
       ipv4,
       ipv6,
     })
@@ -204,8 +214,14 @@ export const deployRole = Effect.fn(function* (spec: RoleSpec) {
   // `Fly.Secret` writes to the App's vault; Fly injects every secret of
   // the App as an environment variable on its Machines.
   // https://alchemy.run/fly/data/secrets#when-fly-should-own-the-secret
+  const machineCount = spec.sizing.regions.length * spec.sizing.countPerRegion
+  const peered = spec.peerDnsEnv !== undefined && machineCount > 1
+  const secrets =
+    peered && spec.peerKey !== undefined
+      ? { ...spec.secrets, [spec.peerKey.env]: spec.peerKey.value }
+      : spec.secrets
   const digests: Output.Output<string | undefined>[] = []
-  for (const [name, value] of Object.entries(spec.secrets)) {
+  for (const [name, value] of Object.entries(secrets)) {
     const secret = yield* Fly.Secret(`${id}Secret${secretId(name)}`, {
       app,
       name,
@@ -232,9 +248,8 @@ export const deployRole = Effect.fn(function* (spec: RoleSpec) {
   // resources do not share that order, so each region also waits for the
   // previous one through `farstar.rolled-after`: a deploy restarts one
   // Machine at a time across the whole role.
-  const machineCount = spec.sizing.regions.length * spec.sizing.countPerRegion
   const peerEnv =
-    spec.peerDnsEnv !== undefined && machineCount > 1
+    peered && spec.peerDnsEnv !== undefined
       ? { [spec.peerDnsEnv]: Output.interpolate`${app.appName}.internal` }
       : {}
 

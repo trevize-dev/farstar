@@ -141,6 +141,8 @@ message CreateSandboxRequest {
 message CreateSandboxResponse {
   Sandbox sandbox = 1;
   // A sandbox token with the exec, files and ports scopes, for the relay.
+  // It never outlives the sandbox, and is empty when the sandbox is already
+  // DELETED or past its expiry.
   string token = 2;
   google.protobuf.Timestamp token_expires_at = 3;
 }
@@ -191,7 +193,7 @@ message StartSandboxResponse {
 
 message CreateSandboxTokenRequest {
   string sandbox_id = 1;
-  // Any of "exec", "files", "ports".
+  // Any of "exec", "files", "ports", "desktop", "desktop:view".
   repeated string scopes = 2;
   // Defaults to one hour; capped by the server.
   google.protobuf.Duration ttl = 3;
@@ -276,6 +278,9 @@ enum ConnectionHealth {
   // Recent creates failed; the connection is skipped during placement until
   // a trial create succeeds.
   CONNECTION_HEALTH_UNHEALTHY = 2;
+  // The provider refused the connection's OAuth refresh token: sign in
+  // with the provider again (farstar login --boat).
+  CONNECTION_HEALTH_NEEDS_SIGN_IN = 3;
 }
 
 message Connection {

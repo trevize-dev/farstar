@@ -86,9 +86,18 @@ Other behaviour worth knowing:
 - **WriteFile.** envd creates parent directories and makes `user` the owner.
   envd cannot set permissions on upload, so a non-zero mode is applied with a
   following `chmod`; mode 0 leaves envd's default. Only permission bits are
-  applied.
-- **Timeouts.** Control API calls are limited to 60 seconds each. Nothing is
+  applied. A mode that keeps group or others from reading (0600, 0700,
+  0640) is never exposed under the default: the file is uploaded into a
+  fresh 0700 directory next to the target, given its mode there and moved
+  into place (`mkdir`, `chmod`, `mv` through Exec). Paths with control
+  characters are refused.
+- **Timeouts.** A control API call without a context deadline is limited to
+  60 seconds; a caller's own deadline, longer or shorter, wins. Nothing is
   retried inside the driver except the readiness probe.
+- **Redirects and hosts.** The HTTP client follows a redirect only on the same
+  origin, so the API key and envd tokens never go to another host. The
+  `domain` credential, the domain the API returns for a sandbox and the
+  sandbox ID must form a plain host name, or the call is refused.
 - **Sessions.** The envd access token and sandbox domain are cached in memory
   per sandbox and fetched from `GET /sandboxes/{id}` when missing, so a
   restarted control plane keeps working.

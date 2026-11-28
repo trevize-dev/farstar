@@ -27,6 +27,7 @@ func prefixed(alias, cols string) string {
 
 // providerCredentialKeys lists the credential keys each known driver reads.
 var providerCredentialKeys = map[string][]string{
+	"boat":    {"api_key", "api_url", "org"},
 	"daytona": {"api_key", "api_url", "organization_id", "target"},
 	"e2b":     {"api_key", "api_url", "domain", "timeout", "max_timeout"},
 	"docker":  {"host"},
@@ -101,7 +102,7 @@ func (s *Server) providerAllowed(name string) bool {
 
 func (s *Server) open(row connectionRow) (*connHandle, error) {
 	if !s.providerAllowed(row.Provider) {
-		return nil, fmt.Errorf("control: the %q provider is not enabled on this server", row.Provider)
+		return nil, provider.Errorf(row.Provider, "new", provider.KindUnsupported, "the %q provider is not enabled on this server", row.Provider)
 	}
 	dc := &s.drivers
 	dc.mu.Lock()
@@ -111,6 +112,9 @@ func (s *Server) open(row connectionRow) (*connHandle, error) {
 		slots = make(chan struct{}, s.tune.maxInFlight)
 		dc.slots[row.ID] = slots
 	}
+	if row.AuthKind == authOAuth && row.NeedsSignIn {
+		return nil, errSignInAgain(row.Provider)
+	}
 	if c, ok := dc.drivers[row.ID]; ok && c.version.Equal(row.UpdatedAt) {
 		return &connHandle{s: s, row: row, drv: c.driver, slots: slots}, nil
 	}
@@ -118,8 +122,17 @@ func (s *Server) open(row connectionRow) (*connHandle, error) {
 	if err != nil {
 		return nil, provider.Errorf(row.Provider, "new", provider.KindAuth, "%v", err)
 	}
-	drv, err := provider.New(row.Provider, creds)
+	// Connections saved before the address policy existed, or under a more
+	// permissive one, are checked again (without DNS) before any use.
+	if err := s.providerPolicy().check(context.Background(), row.Provider, creds, false); err != nil {
+		return nil, provider.Errorf(row.Provider, "new", provider.KindInvalid, "connection %s: %v", row.Name, err)
+	}
+	drv, err := s.newDriver(row, creds)
 	if err != nil {
+		if !isProviderError(err) {
+			// A driver constructor rejecting the stored credentials.
+			err = provider.Errorf(row.Provider, "new", provider.KindInvalid, "%v", err)
+		}
 		return nil, err
 	}
 	dc.drivers[row.ID] = cachedDriver{version: row.UpdatedAt, driver: drv}
@@ -183,7 +196,17 @@ func guarded[T any](ctx context.Context, c *connHandle, op string, d time.Durati
 			return
 		}
 		if err == nil && late != nil {
-			late(v)
+			// Run it as server work, so Close waits for it, and with
+			// panics contained like any provider call.
+			handle := func(context.Context) {
+				_, _ = safely(context.Background(), c.row.Provider, op+"_late", func(context.Context) (nothing, error) {
+					late(v)
+					return nothing{}, nil
+				})
+			}
+			if !c.s.spawn(handle) {
+				handle(context.Background())
+			}
 		}
 	}()
 
@@ -307,9 +330,9 @@ func (c *connHandle) snapshot(ctx context.Context, id, name string) (string, err
 		return sn.Snapshot(ctx, id, name)
 	}, func(ref string) {
 		// The caller gave up; do not keep a snapshot nobody knows about.
-		bg, cancel := context.WithTimeout(context.Background(), c.s.tune.deleteTimeout)
-		defer cancel()
-		if err := sn.DeleteSnapshot(bg, ref); err != nil {
+		// The delete is a provider call like any other: under the
+		// connection's bulkhead, with its own deadline.
+		if err := c.deleteSnapshot(context.Background(), ref); err != nil {
 			c.s.log.Error("could not delete a snapshot that finished after its request gave up",
 				"connection", c.row.ID, "snapshot_ref", ref, "error", err)
 		}
@@ -355,9 +378,9 @@ func (s *Server) runCleanup(ctx context.Context, c cleanupRow) error {
 	}
 	if err != nil {
 		_ = s.store.noteCleanupError(context.WithoutCancel(ctx), c.TenantID, c.ID, err.Error())
-		return err
+		return s.hideInternal("provider delete: could not load its connection", err)
 	}
-	return s.store.finishCleanup(context.WithoutCancel(ctx), c.TenantID, c.ID)
+	return s.hideInternal("provider delete: could not record it", s.store.finishCleanup(context.WithoutCancel(ctx), c.TenantID, c.ID))
 }
 
 // cleanupSandbox runs every provider delete owed for a sandbox. Whatever
@@ -365,7 +388,7 @@ func (s *Server) runCleanup(ctx context.Context, c cleanupRow) error {
 func (s *Server) cleanupSandbox(ctx context.Context, tenant, sandboxID string) error {
 	owed, err := s.store.cleanupsForSandbox(ctx, tenant, sandboxID)
 	if err != nil {
-		return err
+		return s.hideInternal("could not list owed provider deletes", err)
 	}
 	var errs []error
 	for _, c := range owed {

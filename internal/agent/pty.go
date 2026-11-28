@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -51,7 +52,8 @@ func (h *handler) pty(w http.ResponseWriter, r *http.Request) {
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = start.Cwd
-	cmd.Env = append(mergeEnv(start.Env), "TERM=xterm-256color")
+	// TERM is a default: the caller's own value wins.
+	cmd.Env = mergeEnv(start.Env, "TERM=xterm-256color")
 	size := &pty.Winsize{Cols: start.Cols, Rows: start.Rows}
 	if size.Cols == 0 || size.Rows == 0 {
 		size.Cols, size.Rows = 80, 24
@@ -63,7 +65,8 @@ func (h *handler) pty(w http.ResponseWriter, r *http.Request) {
 	}
 	defer term.Close()
 
-	// Terminal output to the client.
+	// Terminal output to the client. A failed write means the client is
+	// gone, which ends the session.
 	outputDone := make(chan struct{})
 	go func() {
 		defer close(outputDone)
@@ -72,6 +75,7 @@ func (h *handler) pty(w http.ResponseWriter, r *http.Request) {
 			n, err := term.Read(buf)
 			if n > 0 {
 				if c.Write(ctx, websocket.MessageBinary, buf[:n]) != nil {
+					cancel()
 					return
 				}
 			}
@@ -83,7 +87,9 @@ func (h *handler) pty(w http.ResponseWriter, r *http.Request) {
 
 	// Client input and control to the terminal. A read error means the
 	// client went away, which ends the session.
+	inputDone := make(chan struct{})
 	go func() {
+		defer close(inputDone)
 		defer cancel()
 		for {
 			typ, data, err := c.Read(ctx)
@@ -126,11 +132,20 @@ func (h *handler) pty(w http.ResponseWriter, r *http.Request) {
 		}
 		msg, _ := json.Marshal(agentapi.PTYControl{Exit: &code})
 		_ = c.Write(ctx, websocket.MessageText, msg)
+		// Close performs the closing handshake, which the input goroutine's
+		// pending Read takes part in; it then returns and cancels.
 		_ = c.Close(websocket.StatusNormalClosure, "")
 	case <-ctx.Done():
-		_ = cmd.Process.Kill()
+		// The shell leads its own session and process group (the pty
+		// package starts it with setsid): kill the whole group, so its
+		// children do not outlive the terminal.
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		<-exited
 	}
+	// Stop the input goroutine before the terminal is closed under it.
+	cancel()
+	c.CloseNow()
+	<-inputDone
 }
 
 func truncate(s string, n int) string {

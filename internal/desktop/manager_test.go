@@ -377,3 +377,55 @@ func TestStartFailureReportsOutput(t *testing.T) {
 		t.Errorf("start after the failures: status = %+v, err = %v", st, err)
 	}
 }
+
+func TestExistingDisplayIgnoresTheSize(t *testing.T) {
+	f := desktoptest.Install(t)
+	m := newManager(t, f, func(c *desktop.Config) {
+		c.XvfbPath = "/no/such/Xvfb"
+		c.Display = ":7"
+	})
+	if _, err := m.Start(context.Background(), desktop.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	// The size of an existing display is not the manager's to set, so a
+	// request for another one is no conflict. Another frame rate is.
+	if _, err := m.Start(context.Background(), desktop.Options{Width: 1920, Height: 1080}); err != nil {
+		t.Errorf("start with a size on an existing display: %v", err)
+	}
+	if _, err := m.Start(context.Background(), desktop.Options{FPS: 5}); !errors.Is(err, desktop.ErrConflict) {
+		t.Errorf("start with another frame rate: %v, want ErrConflict", err)
+	}
+}
+
+func TestStopKillsProcessesThatLeftTheGroup(t *testing.T) {
+	if _, err := os.Stat("/proc/self/status"); err != nil {
+		t.Skip("needs /proc to find processes outside the group")
+	}
+	f := desktoptest.Install(t)
+	f.Set(t, "voxl-escape", true)
+	m := newManager(t, f, nil)
+	if _, err := m.Start(context.Background(), desktop.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	escaped := f.EscapedPID(t)
+	if pgid, _ := syscall.Getpgid(escaped); pgid != escaped {
+		t.Fatalf("the escaped child has pgid %d, want its own group", pgid)
+	}
+	m.Stop()
+	waitGone(t, escaped)
+}
+
+func TestProcessesThatLeftTheGroupDieWithTheManager(t *testing.T) {
+	if _, err := os.Stat("/proc/self/status"); err != nil {
+		t.Skip("needs /proc to find processes outside the group")
+	}
+	f := desktoptest.Install(t)
+	f.Set(t, "voxl-escape", true)
+	m := newManager(t, f, nil)
+	if _, err := m.Start(context.Background(), desktop.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	escaped := f.EscapedPID(t)
+	desktop.Abandon(m)
+	waitGone(t, escaped)
+}

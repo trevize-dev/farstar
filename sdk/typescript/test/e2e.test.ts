@@ -5,9 +5,9 @@
  *   FARSTAR_E2E_SANDBOX    sandbox ID whose agent is connected to it
  *   FARSTAR_E2E_TOKEN      sandbox token with the exec and files scopes
  */
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
-import { CommandTimeoutError, Farstar, NotFoundError } from "../src/index.js";
+import { CommandTimeoutError, Farstar, NotFoundError, type Sandbox } from "../src/index.js";
 
 const relayUrl = process.env.FARSTAR_E2E_RELAY_URL ?? "";
 const id = process.env.FARSTAR_E2E_SANDBOX ?? "";
@@ -15,7 +15,10 @@ const token = process.env.FARSTAR_E2E_TOKEN ?? "";
 const enabled = relayUrl !== "" && id !== "" && token !== "";
 
 describe.skipIf(!enabled)("end to end against a real relay", () => {
-  const sandbox = Farstar.connect({ id, relayUrl, token });
+  let sandbox: Sandbox;
+  beforeAll(() => {
+    sandbox = Farstar.connect({ id, relayUrl, token });
+  });
   const dir = `/tmp/farstar-sdk-e2e-${Date.now()}`;
 
   it("sees the agent connected", async () => {

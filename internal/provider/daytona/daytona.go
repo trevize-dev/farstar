@@ -10,8 +10,8 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"farstar.sh/farstar/internal/provider"
@@ -54,7 +54,22 @@ const (
 	defaultSnapshotTimeout = 10 * time.Minute
 	defaultPollInterval    = time.Second
 	cleanupTimeout         = 20 * time.Second
+	// maxToolboxEntries caps the cached toolbox URLs.
+	maxToolboxEntries = 4096
+	// maxCPU and maxAutoStopMinutes bound what is sent as Daytona's int32
+	// fields.
+	maxCPU             = 1024
+	maxAutoStopMinutes = math.MaxInt32
 )
+
+// withDefaultTimeout bounds ctx by d only when the caller set no deadline,
+// so a caller that allows longer (a big snapshot) is not cut short.
+func withDefaultTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, d)
+}
 
 func init() {
 	provider.Register(Name, func(creds provider.Credentials) (provider.Driver, error) {
@@ -70,8 +85,10 @@ type Driver struct {
 	target         string
 	http           *http.Client
 
-	// toolbox caches sandbox ID -> toolbox base URL.
-	toolbox sync.Map
+	// toolbox caches sandbox ID -> toolbox base URL. It is bounded: an
+	// entry for a sandbox deleted elsewhere is dropped eventually, and a
+	// dropped entry is fetched again.
+	toolbox *provider.Cache[string, string]
 
 	callTimeout       time.Duration
 	createCallTimeout time.Duration
@@ -118,8 +135,11 @@ func New(creds provider.Credentials) (*Driver, error) {
 		organizationID: strings.TrimSpace(creds["organization_id"]),
 		target:         target,
 		// No Client.Timeout: every call carries its own context deadline, and
-		// uploads may legitimately run longer than control calls.
-		http: &http.Client{},
+		// uploads may legitimately run longer than control calls. Redirects
+		// to another origin are refused, so the bearer token and the
+		// organization header never leave the host they were sent to.
+		http:    provider.NewHTTPClient(nil),
+		toolbox: provider.NewCache[string, string](maxToolboxEntries),
 
 		callTimeout:       defaultCallTimeout,
 		createCallTimeout: defaultCreateCallTimeout,
@@ -263,13 +283,24 @@ func dockerfileFor(image string) string {
 	return "FROM " + image + "\n" + keepAliveEntrypoint + "\n"
 }
 
+// imageRefPattern is the grammar of an OCI image reference (Docker's
+// distribution/reference): an optional registry host with port, slash
+// separated lower-case path components, an optional tag and an optional
+// digest. Nothing else may reach the Dockerfile: no whitespace, no
+// backslash (a line continuation), no leading "-" (a FROM flag).
+var imageRefPattern = regexp.MustCompile(
+	`^(?:(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*(?::[0-9]+)?)/)?` +
+		`[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*` +
+		`(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?` +
+		`(?:@[A-Za-z][A-Za-z0-9]*(?:[-_+.][A-Za-z][A-Za-z0-9]*)*:[0-9a-fA-F]{32,})?$`)
+
 // validateImage rejects references Daytona refuses, before a sandbox exists.
 // Daytona requires a tag or digest and does not accept moving tags.
 func validateImage(image string) error {
-	if strings.ContainsAny(image, " \t\r\n") {
-		// The reference is written into a Dockerfile; whitespace would let it
-		// add instructions.
-		return errors.New("image reference must not contain whitespace")
+	if len(image) > 512 || !imageRefPattern.MatchString(image) {
+		// The reference is written into a Dockerfile, so it must be a plain
+		// reference and nothing that could add or change instructions.
+		return errors.New("not a valid image reference")
 	}
 	if strings.Contains(image, "@") {
 		return nil
@@ -308,6 +339,12 @@ func (d *Driver) buildCreate(spec provider.Spec) (*createRequest, error) {
 	}
 	if spec.CPU < 0 || spec.MemoryMB < 0 || spec.DiskGB < 0 || spec.AutoStopAfter < 0 {
 		return nil, errf(op, provider.KindInvalid, "resources and AutoStopAfter must not be negative")
+	}
+	if math.IsNaN(spec.CPU) || spec.CPU > maxCPU {
+		return nil, errf(op, provider.KindInvalid, "CPU must be a number up to %d", maxCPU)
+	}
+	if spec.MemoryMB > math.MaxInt32 || spec.DiskGB > math.MaxInt32 {
+		return nil, errf(op, provider.KindInvalid, "memory or disk is too large")
 	}
 	req := &createRequest{Env: spec.Env, Target: spec.Region}
 	if req.Target == "" {
@@ -351,7 +388,12 @@ func (d *Driver) buildCreate(spec provider.Spec) (*createRequest, error) {
 	}
 
 	if spec.AutoStopAfter > 0 {
-		minutes := int((spec.AutoStopAfter + time.Minute - 1) / time.Minute)
+		// Round up without the overflow of adding a minute first.
+		m := spec.AutoStopAfter / time.Minute
+		if spec.AutoStopAfter%time.Minute != 0 {
+			m++
+		}
+		minutes := int(min(m, maxAutoStopMinutes))
 		req.AutoStopInterval = &minutes
 	}
 	return req, nil
@@ -368,7 +410,7 @@ func (d *Driver) Create(ctx context.Context, spec provider.Spec) (provider.Sandb
 	if err != nil {
 		return provider.Sandbox{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, d.createTimeout)
+	ctx, cancel := withDefaultTimeout(ctx, d.createTimeout)
 	defer cancel()
 
 	var sb *sandbox
@@ -483,7 +525,7 @@ func (d *Driver) findByKey(ctx context.Context, req *createRequest) (*sandbox, e
 			continue
 		}
 		// Oldest wins, so concurrent retries agree on one sandbox.
-		if found == nil || it.CreatedAt < found.CreatedAt {
+		if found == nil || olderThan(it, found) {
 			found = it
 		}
 	}
@@ -504,6 +546,23 @@ func (d *Driver) findByKey(ctx context.Context, req *createRequest) (*sandbox, e
 		return nil, nil
 	}
 	return byName, nil
+}
+
+// olderThan reports whether a was created before b. The timestamps are
+// compared as times (their text need not have the same precision or zone);
+// the ID breaks ties and stands in for an unparsable time.
+func olderThan(a, b *sandbox) bool {
+	ta, errA := time.Parse(time.RFC3339Nano, a.CreatedAt)
+	tb, errB := time.Parse(time.RFC3339Nano, b.CreatedAt)
+	switch {
+	case errA == nil && errB == nil && !ta.Equal(tb):
+		return ta.Before(tb)
+	case errA == nil && errB != nil:
+		return true
+	case errA != nil && errB == nil:
+		return false
+	}
+	return a.ID < b.ID
 }
 
 // getRaw fetches a sandbox by ID or name.
@@ -538,8 +597,9 @@ func (d *Driver) awaitReady(ctx context.Context, op string, sb *sandbox) (*sandb
 			}
 			return sb, nil
 
-		case stateStopped, stateArchived:
+		case stateStopped, stateArchived, statePaused:
 			// An idempotent retry can find the first sandbox auto-stopped.
+			// Daytona's start also resumes a paused sandbox.
 			if !started {
 				started = true
 				if err := d.lifecycle(ctx, sb.ID, "start"); err != nil && statusOf(err) != http.StatusConflict {
@@ -696,7 +756,10 @@ func (d *Driver) Get(ctx context.Context, id string) (provider.Sandbox, error) {
 // Daytona's delete is asynchronous: Delete returns once it is accepted.
 func (d *Driver) Delete(ctx context.Context, id string) error {
 	const op = "delete"
-	ctx, cancel := context.WithTimeout(ctx, d.stateTimeout)
+	if id == "" {
+		return errf(op, provider.KindInvalid, "sandbox id is empty")
+	}
+	ctx, cancel := withDefaultTimeout(ctx, d.stateTimeout)
 	defer cancel()
 	for {
 		err := d.do(ctx, request{
@@ -728,7 +791,7 @@ func (d *Driver) Delete(ctx context.Context, id string) error {
 // not an error.
 func (d *Driver) Stop(ctx context.Context, id string) error {
 	const op = "stop"
-	ctx, cancel := context.WithTimeout(ctx, d.stateTimeout)
+	ctx, cancel := withDefaultTimeout(ctx, d.stateTimeout)
 	defer cancel()
 	sb, err := d.getRaw(ctx, id)
 	if err != nil {
@@ -774,7 +837,7 @@ func (d *Driver) Stop(ctx context.Context, id string) error {
 // Start starts a stopped sandbox and returns once it runs commands again.
 func (d *Driver) Start(ctx context.Context, id string) error {
 	const op = "start"
-	ctx, cancel := context.WithTimeout(ctx, d.createTimeout)
+	ctx, cancel := withDefaultTimeout(ctx, d.createTimeout)
 	defer cancel()
 	sb, err := d.getRaw(ctx, id)
 	if err != nil {
@@ -802,10 +865,13 @@ type snapshot struct {
 // the snapshot.
 func (d *Driver) Snapshot(ctx context.Context, id, name string) (string, error) {
 	const op = "snapshot"
+	if id == "" {
+		return "", errf(op, provider.KindInvalid, "sandbox id is empty")
+	}
 	if name == "" {
 		name = namePrefix + "snap-" + randomHex(8)
 	}
-	ctx, cancel := context.WithTimeout(ctx, d.snapshotTimeout)
+	ctx, cancel := withDefaultTimeout(ctx, d.snapshotTimeout)
 	defer cancel()
 	err := d.do(ctx, request{
 		method: http.MethodPost,

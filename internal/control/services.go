@@ -49,6 +49,9 @@ func (s *Server) connectionProto(c *connectionRow) *farstarv1.Connection {
 	if c.BreakerOpenedAt != nil {
 		out.Health = farstarv1.ConnectionHealth_CONNECTION_HEALTH_UNHEALTHY
 	}
+	if c.AuthKind == authOAuth && c.NeedsSignIn {
+		out.Health = farstarv1.ConnectionHealth_CONNECTION_HEALTH_NEEDS_SIGN_IN
+	}
 	if conn, err := s.open(*c); err == nil {
 		out.Capabilities = capabilitiesProto(conn.drv.Capabilities())
 	} else {
@@ -69,8 +72,9 @@ func (a connectionAPI) ListProviders(context.Context, *connect.Request[farstarv1
 	return connect.NewResponse(out), nil
 }
 
-// checkCredentials rejects credentials the driver cannot be built from.
-func checkCredentials(providerName string, creds map[string]string) error {
+// checkCredentials rejects credentials the driver cannot be built from, and
+// provider addresses the server's policy refuses (provider_urls.go).
+func (s *Server) checkCredentials(ctx context.Context, providerName string, creds map[string]string) error {
 	if len(creds) > 32 {
 		return invalidArgument("too many credential keys")
 	}
@@ -78,6 +82,9 @@ func checkCredentials(providerName string, creds map[string]string) error {
 		if k == "" || len(k) > 128 || len(v) > 16<<10 {
 			return invalidArgument("credential %q: the key or value is too long", k)
 		}
+	}
+	if err := s.providerPolicy().check(ctx, providerName, creds, true); err != nil {
+		return invalidArgument("%v", err)
 	}
 	if _, err := provider.New(providerName, provider.Credentials(creds)); err != nil {
 		return invalidArgument("the %s driver does not accept these credentials: %v", providerName, err)
@@ -97,11 +104,14 @@ func (a connectionAPI) CreateConnection(ctx context.Context, req *connect.Reques
 	if !s.providerAllowed(m.GetProvider()) {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("the %q provider runs sandboxes on the server's own machine and is not enabled on this server (FARSTAR_MACHINE_PROVIDERS)", m.GetProvider()))
 	}
+	if err := s.checkLimit(ctx, s.store.db, tenant, LimitConnections); err != nil {
+		return nil, err
+	}
 	creds := m.GetCredentials()
 	if creds == nil {
 		creds = map[string]string{}
 	}
-	if err := checkCredentials(m.GetProvider(), creds); err != nil {
+	if err := s.checkCredentials(ctx, m.GetProvider(), creds); err != nil {
 		return nil, err
 	}
 	row := connectionRow{ID: newID("con"), TenantID: tenant, Name: m.GetName(), Provider: m.GetProvider(), Priority: m.GetPriority()}
@@ -153,7 +163,7 @@ func (a connectionAPI) UpdateConnection(ctx context.Context, req *connect.Reques
 	}
 	var sealed []byte
 	if creds := m.GetCredentials(); len(creds) > 0 {
-		if err := checkCredentials(row.Provider, creds); err != nil {
+		if err := s.checkCredentials(ctx, row.Provider, creds); err != nil {
 			return nil, err
 		}
 		if sealed, err = s.sealCredentials(row.ID, creds); err != nil {
@@ -228,8 +238,11 @@ func (a poolAPI) PutPool(ctx context.Context, req *connect.Request[farstarv1.Put
 	if m.GetSize() < 0 || m.GetSize() > maxPoolSize {
 		return nil, invalidArgument("size must be between 0 and %d", maxPoolSize)
 	}
-	if len(m.GetImage()) > maxSandboxImage {
-		return nil, invalidArgument("image is too long")
+	if len(m.GetImage()) > maxSandboxImage || hasNUL(m.GetImage()) {
+		return nil, invalidArgument("image is too long or contains NUL")
+	}
+	if len(m.GetRegion()) > maxShortText || hasNUL(m.GetRegion()) || len(m.GetResources().GetGpu()) > maxShortText || hasNUL(m.GetResources().GetGpu()) {
+		return nil, invalidArgument("region and resources.gpu must be at most %d characters, without NUL", maxShortText)
 	}
 	if err := validateResources(m.GetResources()); err != nil {
 		return nil, err
@@ -250,6 +263,11 @@ func (a poolAPI) PutPool(ctx context.Context, req *connect.Request[farstarv1.Put
 		return nil, providerError(err)
 	}
 	caps := conn.drv.Capabilities()
+	// A pool the connection cannot serve would fail to warm every pass.
+	probe := createPlan{sb: sandboxRow{GPU: m.GetResources().GetGpu(), Region: m.GetRegion()}}
+	if why := unsupported(caps, &probe); why != "" {
+		return nil, failedPrecondition("connection %s cannot host this pool: %s", connRow.Name, why)
+	}
 	if maxAge == 0 {
 		// Provider-aware default: well inside the provider's lifetime cap,
 		// so a sandbox still has most of its life left when handed out.

@@ -97,7 +97,7 @@ func (a connectionAPI) TestConnection(ctx context.Context, req *connect.Request[
 		// Track the sandbox before doing anything else with it, so it is
 		// deleted even if this process dies mid-probe.
 		_, err = queueCleanup(context.WithoutCancel(ctx), s.store.db, tenant, row.ID, psb.ID, probeID, "connection probe", s.tune.opLease)
-		return err
+		return s.hideInternal("connection probe: could not track the probe sandbox", err)
 	})
 	if !created {
 		if psb.ID != "" {

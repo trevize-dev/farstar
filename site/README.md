@@ -17,11 +17,11 @@ JavaScript, no external fonts, no CDN and no tracking.
 | `farstar/index.html` | Go import page: `go-import` and `go-source` meta tags, and a redirect to the repository for people |
 | `404.html` | Not-found page. Also carries the Go meta tags as a fallback (see below) |
 | `_redirects` | Rewrite rule for the Go import path (Cloudflare Pages format) |
-| `_headers` | Security and cache headers (Cloudflare Pages format) |
+| `_headers` | Security and cache headers (Cloudflare Pages format): HSTS for a year including subdomains (every `farstar.sh` host is HTTPS-only), a Permissions-Policy that turns off camera, microphone, location and the like (the bridge keeps fullscreen and clipboard writes), and the Content-Security-Policy |
 | `serve.json` | The same rewrite for local preview with `serve` |
 | `favicon.svg`, `og.svg`, `og.png` | Icon and social card. `og.png` is rendered from `og.svg` |
 | `robots.txt` | Allows all crawlers |
-| `bridge/` | Proof of concept: a guided flight through Farstar from the cockpit of the Far Star. Painted plates (`art/`, generated with an image model; prompts in `art/SOURCES.md`, raw files in `/design/bridge/raw`) lit, rained on and flown through with WebGPU (`shaders.js`, `gpu.js`, `world.js`), with a Canvas 2D fallback (`flat.js`, `?canvas2d`). The ship computer's voice is pre-rendered with OpenAI TTS (`voice/`, `tools/voice.mjs`); the score and effects are synthesised with Web Audio (`audio.js`). `?awake` skips the power-up. It is the one page with scripts; `_headers` gives `/bridge/*` its own Content-Security-Policy |
+| `bridge/` | Proof of concept: a cinematic, playable flight through Farstar from the cockpit of the Far Star, driven from its command line: a cold open and title, exterior chase and fly-past shots, an asteroid gauntlet you steer through, a dogfight, a credits roll. Real-time 3D space with WebGPU (`space.js` camera, shots, flights and jumps; `fx.js` particles and canopy damage; `shaders.js`; `gpu.js`), a Canvas 2D fallback (`flat.js`, `?canvas2d`). Art generated with an image model (`art/space/`, `art/cine/`, prompts in each `SOURCES.md`; raw files in `/design/bridge`). Voices are pre-rendered with OpenAI TTS from `voice/lines.json`, one voice per character (`tools/voice.mjs`); the score and effects are synthesised with Web Audio (`audio.js`). `?awake` skips the intro, `?debug` exposes `window.__bridge`. It is the one page with scripts; `_headers` gives `/bridge/*` its own Content-Security-Policy |
 
 ## Preview locally
 

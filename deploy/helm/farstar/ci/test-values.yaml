@@ -3,11 +3,18 @@ image:
   repository: registry.example.com/farstar
 config:
   previewDomain: preview.example.com
+  egressPublicUrl: https://egress.example.com
 secrets:
   signingKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
   verifyKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  encryptionKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  encryptionKeys: k20261128-test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  relayPeerKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
   databaseUrl: postgres://farstar:password@postgres.example.com:5432/farstar
+relay:
+  replicaCount: 2
+egress:
+  service:
+    type: LoadBalancer
 ingress:
   enabled: true
   className: nginx
@@ -21,7 +28,5 @@ ingress:
     annotations:
       nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
       nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
-  egress:
-    enabled: true
-    host: egress.example.com
-    tlsSecretName: farstar-egress-tls
+networkPolicy:
+  enabled: true

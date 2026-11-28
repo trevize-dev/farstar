@@ -37,3 +37,17 @@ describe("durations", () => {
     expect(fromProtoDuration(undefined)).toBeUndefined();
   });
 });
+
+describe("proto durations at the edges", () => {
+  it("carries a rounded-up fraction into the seconds", () => {
+    expect(toProtoDuration(0.9999999999)).toEqual({ seconds: 1n, nanos: 0 });
+    expect(toProtoDuration(2.9999999996)).toEqual({ seconds: 3n, nanos: 0 });
+  });
+
+  it("refuses durations that overflow instead of throwing a RangeError", () => {
+    expect(() => toProtoDuration("9".repeat(400))).toThrow(FarstarError);
+    expect(() => toProtoDuration(`${"9".repeat(400)}s`)).toThrow(FarstarError);
+    expect(() => toProtoDuration(1e300)).toThrow(FarstarError);
+    expect(toProtoDuration(315_576_000_000)).toEqual({ seconds: 315_576_000_000n, nanos: 0 });
+  });
+});

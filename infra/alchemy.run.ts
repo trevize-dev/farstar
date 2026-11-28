@@ -12,7 +12,7 @@
  *   database.ts   Neon Postgres
  *   snapshots.ts  R2 bucket for sandbox snapshots
  *   control.ts    control plane   api.<domain>
- *   relay.ts      relay           relay.<domain>, *.preview.<domain>
+ *   relay.ts      relay           relay.<domain>, *.<run domain>
  *   egress.ts     egress proxy    egress.<domain>
  *
  * See README.md for credentials, bootstrap and day-to-day commands.
@@ -25,7 +25,7 @@ import * as Alchemy from "alchemy";
 import { Stack } from "alchemy/Stack";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { STACK_NAME, ZONE_NAME, stageConfig } from "./src/config.ts";
+import { RUN_ZONE_NAME, STACK_NAME, ZONE_NAME, stageConfig } from "./src/config.ts";
 import { deployControl } from "./src/control.ts";
 import { deployDatabase } from "./src/database.ts";
 import { deployEgress } from "./src/egress.ts";
@@ -56,6 +56,7 @@ export default Alchemy.Stack(
     // not own, so it is looked up, never created, adopted or deleted.
     // https://alchemy.run/infrastructure-as-code/references#look-up-a-resource-alchemy-doesnt-manage
     const zone = Cloudflare.Zone.Zone.lookup({ name: ZONE_NAME });
+    const runZone = Cloudflare.Zone.Zone.lookup({ name: RUN_ZONE_NAME });
 
     const database = yield* deployDatabase(config);
     const snapshots = yield* deploySnapshots(config);
@@ -65,7 +66,12 @@ export default Alchemy.Stack(
       zoneId: zone.zoneId,
       databaseUrl: database.url,
     });
-    const relay = yield* deployRelay({ config, zoneId: zone.zoneId });
+    const relay = yield* deployRelay({
+      config,
+      zoneId: zone.zoneId,
+      runZoneId: runZone.zoneId,
+      databaseUrl: database.url,
+    });
     const egress = yield* deployEgress({
       config,
       zoneId: zone.zoneId,

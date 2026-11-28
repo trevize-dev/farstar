@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 )
 
 // Client reaches one sandbox's agent through a relay.
@@ -36,8 +37,35 @@ func (e *StatusError) Error() string {
 	return fmt.Sprintf("farstar: %d %s: %s", e.Code, http.StatusText(e.Code), e.Message)
 }
 
+// ExecError is an error event of the exec stream: the command did not run to
+// an exit code. ExecStream and Exec return it; use errors.As to get it.
+type ExecError struct {
+	// Reason is the agent's stable code, such as ReasonTimeout or
+	// ReasonStartFailed. Agents older than the field send none.
+	Reason string
+	// Message is the agent's description of the failure.
+	Message string
+}
+
+func (e *ExecError) Error() string { return "farstar: exec: " + e.Message }
+
+// TimedOut reports whether the command was killed for running past its
+// timeout. An agent that sends no reason is recognised by its message.
+func (e *ExecError) TimedOut() bool {
+	if e.Reason != "" {
+		return e.Reason == ReasonTimeout
+	}
+	return strings.Contains(e.Message, "command timed out")
+}
+
+// sandboxURL is the relay address of the sandbox, without a trailing slash.
+// A RelayURL that ends in "/" is accepted.
+func (c *Client) sandboxURL() string {
+	return strings.TrimRight(c.RelayURL, "/") + "/v1/sandboxes/" + url.PathEscape(c.Sandbox)
+}
+
 func (c *Client) do(ctx context.Context, method, path string, q url.Values, body io.Reader) (*http.Response, error) {
-	u := c.RelayURL + "/v1/sandboxes/" + url.PathEscape(c.Sandbox) + path
+	u := c.sandboxURL() + path
 	if len(q) > 0 {
 		u += "?" + q.Encode()
 	}
@@ -89,7 +117,8 @@ func (c *Client) Info(ctx context.Context) (Info, error) {
 }
 
 // ExecStream runs a command and calls fn for every output event. It returns
-// the exit code.
+// the exit code. When the agent reports that the command did not run to an
+// exit code (it timed out, or could not start), the error is an *ExecError.
 func (c *Client) ExecStream(ctx context.Context, req ExecRequest, fn func(ExecEvent) error) (int, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -111,7 +140,7 @@ func (c *Client) ExecStream(ctx context.Context, req ExecRequest, fn func(ExecEv
 		case EventExit:
 			return ev.Code, nil
 		case EventError:
-			return 0, errors.New("farstar: exec: " + ev.Message)
+			return 0, &ExecError{Reason: ev.Reason, Message: ev.Message}
 		default:
 			if fn != nil {
 				if err := fn(ev); err != nil {
@@ -237,7 +266,7 @@ func (c *Client) DesktopStatus(ctx context.Context) (DesktopStatus, error) {
 // shows the desktop there; programs reach the streamer's HTTP endpoints, such
 // as "screenshot", below it with an Authorization header.
 func (c *Client) DesktopStreamURL() string {
-	return c.RelayURL + "/v1/sandboxes/" + url.PathEscape(c.Sandbox) + "/agent/v1/desktop/stream/"
+	return c.sandboxURL() + "/agent/v1/desktop/stream/"
 }
 
 // DesktopViewerLink returns a link that opens the desktop in a browser. The

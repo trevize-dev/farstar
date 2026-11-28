@@ -29,6 +29,7 @@ must be on `PATH`. Credentials, all optional:
 | --------- | --------------------------------------------------------------------------------------------- |
 | `host`    | Daemon to use, in `DOCKER_HOST` form. Empty uses the CLI default and current docker context.   |
 | `network` | Docker network to attach every sandbox to. Empty uses the default bridge network.             |
+| `pids_limit` | Most processes one container may run (`--pids-limit`). Default 4096; `0` means no limit.   |
 
 ```go
 import (
@@ -81,22 +82,30 @@ container name instead.
 - **Idempotency**: Create first looks for a container with the key's label and
   returns it. The container is also named after a hash of the key, so two
   concurrent Creates with one key cannot both succeed.
-- **Limits**: `Spec.CPU` becomes `--cpus`, `Spec.MemoryMB` becomes `--memory`.
-  `DiskGB`, `Region` and `AutoStopAfter` are ignored. `GPU` is rejected.
+- **Limits**: `Spec.CPU` becomes `--cpus`, `Spec.MemoryMB` becomes `--memory`
+  and `--memory-swap` with the same value, so no swap comes on top. Every
+  container gets `--pids-limit` (see `pids_limit`). `DiskGB`, `Region` and
+  `AutoStopAfter` are ignored. `GPU` is rejected.
 - **Exec** is `docker exec`; with `Detach` it is `docker exec --detach`.
   A command that runs and fails is reported through `ExitCode`, not as an
   error. Cancelling the context stops the CLI, but Docker leaves the process
   in the container running.
 - **WriteFile** streams a one-file tar archive to `docker cp`. Missing parent
-  directories are created; the file is owned by root.
+  directories are created; the file is owned by root. No data is an empty
+  file.
 - **Stop / Start** are `docker stop` and `docker start`. The disk survives,
   processes do not: the agent has to be started again after Start.
 - **Snapshot** is `docker commit` to a local image named
   `farstar-snapshot/<name>:<random>`. It captures the disk only, never memory.
   The image also keeps the labels and environment of the sandbox it was taken
   from, so a sandbox restored from it inherits them unless the new Spec sets
-  the same keys. Snapshots live in the daemon's image store and are not pushed
-  anywhere.
+  the same keys. The variables Farstar set for that one sandbox are emptied
+  first: the proxy variables (whose URL holds the sandbox's egress token),
+  `FARSTAR_*` variables, and any variable holding a secret placeholder
+  (`fst_ph_...`). Docker cannot remove a variable from an image, so they stay
+  set to the empty string, which clients treat like an unset proxy. The CA
+  bundle variables are kept; they name files inside the snapshot. Snapshots
+  live in the daemon's image store and are not pushed anywhere.
 - **Delete** is `docker rm --force --volumes` and succeeds when the container
   is already gone.
 

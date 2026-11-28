@@ -27,8 +27,9 @@ Farstar's authentication in front of the application.
   (`<port>-<sandbox>.<preview domain>`). It is served on the same wildcard
   DNS name and certificate as previews, with the scheme previews use.
 - **Pass-through.** The relay forwards the method, path, query, body and every
-  header to the port unchanged: `Authorization`, cookies (even ones named like
-  Farstar's), and WebSocket upgrades. It adds `X-Forwarded-For`,
+  header to the port unchanged: `Authorization`, cookies, and WebSocket
+  upgrades. The only exception is the relay's own cookies (names starting
+  with `farstar_` or `__Host-farstar_`), which never reach an application. It adds `X-Forwarded-For`,
   `X-Forwarded-Host` and `X-Forwarded-Proto`, and drops the hop-by-hop
   headers every HTTP proxy drops. It never reads anything on a public hostname
   as a Farstar credential and never sets a cookie there. Responses, including
@@ -76,6 +77,11 @@ choices considered:
   tunnel by asking each other about the label (`GET /v1/public-ports/<label>`),
   which reveals nothing beyond what the label already grants.
 
-Not done yet: the SDKs have no wrapper for `PublicPortService` (it is plain
-ConnectRPC, `POST /farstar.v1.PublicPortService/PublishPort` with
-`{"sandboxId": "…", "port": 3000}`).
+## SDKs
+
+Both SDKs wrap `PublicPortService`: `farstar.publicPorts` in TypeScript and
+`farstar.public_ports` in Python, each with `publish`, `list` and
+`unpublish`. They return the `url` exactly as the server sends it; use it as
+given and do not build it from the label. Without an SDK it is plain
+ConnectRPC: `POST /farstar.v1.PublicPortService/PublishPort` with
+`{"sandboxId": "…", "port": 3000}`.

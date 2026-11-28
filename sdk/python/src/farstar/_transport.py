@@ -27,6 +27,8 @@ def transport_error(exc: httpx.HTTPError) -> TransportError:
 def _control_headers(api_key: str) -> Dict[str, str]:
     return {
         "Content-Type": "application/json",
+        # Connect servers may refuse unary calls that do not name the protocol version.
+        "Connect-Protocol-Version": "1",
         "Authorization": f"Bearer {api_key}",
         "User-Agent": USER_AGENT,
     }

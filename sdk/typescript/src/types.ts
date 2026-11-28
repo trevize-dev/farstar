@@ -10,6 +10,7 @@ import {
   type PlacementAttempt as PbPlacementAttempt,
   type Pool as PbPool,
   type ProbeStep as PbProbeStep,
+  type PublicPort as PbPublicPort,
   type Provider as PbProvider,
   type Resources as PbResources,
   type Sandbox as PbSandbox,
@@ -118,7 +119,11 @@ export interface Provider {
   credentialKeys: string[];
 }
 
-export type ConnectionHealth = "unspecified" | "healthy" | "unhealthy";
+export type ConnectionHealth =
+  | "unspecified"
+  | "healthy"
+  | "unhealthy"
+  | "needs_sign_in";
 
 /** One account at one sandbox provider. */
 export interface Connection {
@@ -249,6 +254,23 @@ export interface AgentInfo {
   arch: string;
 }
 
+/**
+ * A port published on a public hostname, reachable without a Farstar token;
+ * see docs/public-ports.md.
+ */
+export interface PublicPort {
+  sandboxId: string;
+  port: number;
+  /** The hostname's first label. */
+  label: string;
+  /**
+   * Where the port is reachable. Use it as given: it is not built from
+   * `label`, and the route behind it may change.
+   */
+  url: string;
+  createdAt: Date | undefined;
+}
+
 /** A sandbox token scope. */
 export type TokenScope = "exec" | "files" | "ports";
 
@@ -270,6 +292,7 @@ const connectionHealths: { [K in PbConnectionHealth]: ConnectionHealth } = {
   [PbConnectionHealth.UNSPECIFIED]: "unspecified",
   [PbConnectionHealth.HEALTHY]: "healthy",
   [PbConnectionHealth.UNHEALTHY]: "unhealthy",
+  [PbConnectionHealth.NEEDS_SIGN_IN]: "needs_sign_in",
 };
 
 export function toDate(ts: Timestamp | undefined): Date | undefined {
@@ -462,4 +485,8 @@ export function toUsage(u: PbGetUsageResponse): Usage {
     sandboxes: u.sandboxes,
     connections: u.connections.map(toConnectionUsage),
   };
+}
+
+export function toPublicPort(p: PbPublicPort): PublicPort {
+  return { sandboxId: p.sandboxId, port: p.port, label: p.label, url: p.url, createdAt: toDate(p.createdAt) };
 }

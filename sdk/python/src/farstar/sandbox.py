@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import AsyncGenerator
 from datetime import datetime
+from ssl import SSLContext
 from types import TracebackType
 from typing import AsyncIterator, Dict, Iterator, List, Mapping, Optional, Sequence, Type, Union
 
@@ -36,7 +37,7 @@ from ._transport import (
     ControlPlane,
     transport_error,
 )
-from ._wire import Duration, duration_seconds, loads, loads_object
+from ._wire import Duration, JSONValue, duration_seconds, loads, loads_object
 from .errors import (
     APIKeyRequiredError,
     AuthenticationError,
@@ -75,6 +76,21 @@ _FILE_TIMEOUT = httpx.Timeout(300.0, connect=10.0)
 
 def _exec_timeout(request: ExecRequest) -> httpx.Timeout:
     return httpx.Timeout(connect=10.0, read=request.read_timeout(), write=60.0, pool=10.0)
+
+
+def _listing(body: bytes) -> JSONValue:
+    """Parses a directory listing; a body that is not JSON is the agent's error."""
+    try:
+        return loads(body)
+    except ValueError as exc:
+        detail = f"the agent returned a directory listing that is not JSON: {exc}"
+        raise FarstarError(detail) from exc
+
+
+def _poll_interval(interval: float) -> float:
+    if isinstance(interval, bool) or not interval > 0 or interval == float("inf"):
+        raise ValueError(f"interval must be a positive number of seconds, got {interval!r}")
+    return float(interval)
 
 
 def _check(result: ExecResult, check: bool) -> ExecResult:
@@ -236,7 +252,7 @@ class Files:
     def list(self, path: str) -> List[FileEntry]:
         """Lists a directory."""
         body = self._sandbox._request("GET", "/agent/v1/files/list", params={"path": path})
-        return file_entries_from_json(loads(body))
+        return file_entries_from_json(_listing(body))
 
     def remove(self, path: str) -> None:
         """Removes a file or a whole directory tree. A missing path is not an error."""
@@ -318,13 +334,16 @@ class Sandbox(_SandboxBase):
             raise APIKeyRequiredError(_NO_API_KEY.format(what=what))
         return self._control
 
-    def _bearer(self, *, force_refresh: bool = False) -> str:
+    def _bearer(self, *, rejected: Optional[str] = None) -> str:
         """Returns a valid sandbox token, minting a new one when needed."""
         if self._control is None:
             return self._token_without_control()
         with self._token_lock:
-            token = None if force_refresh else self._usable_token()
-            if token is None:
+            token = self._usable_token()
+            # A refresh is forced for the token the relay refused; when
+            # another request already replaced it, use the replacement, so
+            # concurrent 401s mint only one new token.
+            if token is None or token == rejected:
                 token = self._set_token(
                     self._control.create_sandbox_token(self._id, SESSION_SCOPES)
                 )
@@ -347,8 +366,9 @@ class Sandbox(_SandboxBase):
         """
         url = self._url(path)
         attempt = 0
+        rejected: Optional[str] = None
         while True:
-            token = self._bearer(force_refresh=attempt > 0)
+            token = self._bearer(rejected=rejected)
             request = self._http.build_request(
                 method,
                 url,
@@ -369,6 +389,7 @@ class Sandbox(_SandboxBase):
                 raise transport_error(exc) from exc
             if response.status_code == 401 and attempt == 0 and self._control is not None:
                 attempt += 1
+                rejected = token
                 continue
             raise response_error(
                 response.status_code, body, token_expired=self._token_state.expired()
@@ -472,21 +493,28 @@ class Sandbox(_SandboxBase):
         env: Optional[Mapping[str, str]] = None,
         cols: int = 80,
         rows: int = 24,
+        ssl: Optional[SSLContext] = None,
     ) -> Terminal:
         """Opens an interactive terminal. ``cmd`` defaults to the user's shell.
 
         Needs the ``websockets`` package (``pip install "farstar[terminal]"``).
+
+        The terminal's WebSocket does not go through ``http_client``: pass
+        ``ssl`` to trust a private CA for it. Proxies come from the
+        ``HTTPS_PROXY``/``HTTP_PROXY`` environment variables (websockets 15
+        or newer).
         """
         start = pty_start(cmd, cwd=cwd, env=env, cols=cols, rows=rows)
         url = websocket_url(self._url("/agent/v1/pty"))
+        token = self._bearer()
         try:
-            return open_terminal(url, self._bearer(), start)
+            return open_terminal(url, token, start, ssl=ssl)
         except AuthenticationError:
             if self._control is None:
                 if self._token_state.expired():
                     raise TokenExpiredError() from None
                 raise
-        return open_terminal(url, self._bearer(force_refresh=True), start)
+        return open_terminal(url, self._bearer(rejected=token), start, ssl=ssl)
 
     def preview_url(
         self, port: int, *, token: Union[bool, str] = False, ttl: Optional[Duration] = None
@@ -527,6 +555,7 @@ class Sandbox(_SandboxBase):
 
     def wait_until_running(self, timeout: Duration = 300, *, interval: float = 1.0) -> SandboxInfo:
         """Polls until the sandbox is RUNNING, for sandboxes created with ``wait=False``."""
+        interval = _poll_interval(interval)
         deadline = time.monotonic() + duration_seconds(timeout)
         while True:
             info = self.refresh()
@@ -535,11 +564,14 @@ class Sandbox(_SandboxBase):
             failure = _terminal_failure(info)
             if failure is not None:
                 raise failure
-            if time.monotonic() + interval > deadline:
+            # Sleep until the next check or only until the deadline, so the
+            # last check happens at the deadline instead of an interval early.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise WaitTimeoutError(
                     f"sandbox {self._id} is still {info.state.value} after {timeout!r}"
                 )
-            time.sleep(interval)
+            time.sleep(min(interval, remaining))
 
     def stop(self) -> SandboxInfo:
         """Stops the sandbox, keeping its disk.
@@ -637,7 +669,7 @@ class AsyncFiles:
     async def list(self, path: str) -> List[FileEntry]:
         """Lists a directory."""
         body = await self._sandbox._request("GET", "/agent/v1/files/list", params={"path": path})
-        return file_entries_from_json(loads(body))
+        return file_entries_from_json(_listing(body))
 
     async def remove(self, path: str) -> None:
         """Removes a file or a whole directory tree. A missing path is not an error."""
@@ -714,15 +746,18 @@ class AsyncSandbox(_SandboxBase):
             raise APIKeyRequiredError(_NO_API_KEY.format(what=what))
         return self._control
 
-    async def _bearer(self, *, force_refresh: bool = False) -> str:
+    async def _bearer(self, *, rejected: Optional[str] = None) -> str:
         """Returns a valid sandbox token, minting a new one when needed."""
         if self._control is None:
             return self._token_without_control()
         if self._token_lock is None:
             self._token_lock = asyncio.Lock()
         async with self._token_lock:
-            token = None if force_refresh else self._usable_token()
-            if token is None:
+            token = self._usable_token()
+            # A refresh is forced for the token the relay refused; when
+            # another request already replaced it, use the replacement, so
+            # concurrent 401s mint only one new token.
+            if token is None or token == rejected:
                 token = self._set_token(
                     await self._control.create_sandbox_token(self._id, SESSION_SCOPES)
                 )
@@ -745,8 +780,9 @@ class AsyncSandbox(_SandboxBase):
         """
         url = self._url(path)
         attempt = 0
+        rejected: Optional[str] = None
         while True:
-            token = await self._bearer(force_refresh=attempt > 0)
+            token = await self._bearer(rejected=rejected)
             request = self._http.build_request(
                 method,
                 url,
@@ -767,6 +803,7 @@ class AsyncSandbox(_SandboxBase):
                 raise transport_error(exc) from exc
             if response.status_code == 401 and attempt == 0 and self._control is not None:
                 attempt += 1
+                rejected = token
                 continue
             raise response_error(
                 response.status_code, body, token_expired=self._token_state.expired()
@@ -878,8 +915,12 @@ class AsyncSandbox(_SandboxBase):
         env: Optional[Mapping[str, str]] = None,
         cols: int = 80,
         rows: int = 24,
+        ssl: Optional[SSLContext] = None,
     ) -> AsyncTerminal:
         """Opens an interactive terminal. ``cmd`` defaults to the user's shell.
+
+        As with ``Sandbox.terminal``, the WebSocket does not go through
+        ``http_client``; pass ``ssl`` to trust a private CA for it.
 
         Needs the ``websockets`` package (``pip install "farstar[terminal]"``)::
 
@@ -888,14 +929,15 @@ class AsyncSandbox(_SandboxBase):
         """
         start = pty_start(cmd, cwd=cwd, env=env, cols=cols, rows=rows)
         url = websocket_url(self._url("/agent/v1/pty"))
+        token = await self._bearer()
         try:
-            return await open_async_terminal(url, await self._bearer(), start)
+            return await open_async_terminal(url, token, start, ssl=ssl)
         except AuthenticationError:
             if self._control is None:
                 if self._token_state.expired():
                     raise TokenExpiredError() from None
                 raise
-        return await open_async_terminal(url, await self._bearer(force_refresh=True), start)
+        return await open_async_terminal(url, await self._bearer(rejected=token), start, ssl=ssl)
 
     async def preview_url(
         self, port: int, *, token: Union[bool, str] = False, ttl: Optional[Duration] = None
@@ -940,6 +982,7 @@ class AsyncSandbox(_SandboxBase):
         self, timeout: Duration = 300, *, interval: float = 1.0
     ) -> SandboxInfo:
         """Polls until the sandbox is RUNNING, for sandboxes created with ``wait=False``."""
+        interval = _poll_interval(interval)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + duration_seconds(timeout)
         while True:
@@ -949,11 +992,12 @@ class AsyncSandbox(_SandboxBase):
             failure = _terminal_failure(info)
             if failure is not None:
                 raise failure
-            if loop.time() + interval > deadline:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
                 raise WaitTimeoutError(
                     f"sandbox {self._id} is still {info.state.value} after {timeout!r}"
                 )
-            await asyncio.sleep(interval)
+            await asyncio.sleep(min(interval, remaining))
 
     async def stop(self) -> SandboxInfo:
         """Stops the sandbox, keeping its disk.

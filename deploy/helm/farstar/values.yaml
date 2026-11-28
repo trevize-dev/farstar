@@ -22,8 +22,9 @@ config:
   # FARSTAR_RELAY_PUBLIC_URL (required): URL agents and clients use to reach
   # the relay. Defaults to https://<ingress.relay.host> when that is set.
   relayPublicUrl: ""
-  # FARSTAR_EGRESS_PUBLIC_URL: URL sandboxes use to reach the egress proxy.
-  # Defaults to https://<ingress.egress.host> when that ingress is enabled.
+  # FARSTAR_EGRESS_PUBLIC_URL: URL sandboxes use to reach the egress proxy,
+  # such as the address of the egress LoadBalancer Service. The egress proxy
+  # is not served through the Ingress (see egress.service below).
   egressPublicUrl: ""
   # FARSTAR_PREVIEW_DOMAIN: wildcard domain for preview URLs, such as
   # preview.example.com. A sandbox port is served at <port>-<sandbox>.<domain>.
@@ -31,33 +32,69 @@ config:
   previewDomain: ""
   # FARSTAR_LOG_LEVEL: debug, info, warn or error.
   logLevel: info
+  # FARSTAR_MACHINE_PROVIDERS (control, optional): comma-separated "docker"
+  # and "host", the providers that run sandboxes on the server's own machine.
+  # Anyone who may create connections can then reach that machine, so leave
+  # it empty unless the server has a single user.
+  machineProviders: ""
+  # FARSTAR_SECRET_STORE_ALLOW_PRIVATE (control and egress, optional): allow
+  # external secret stores (Vault) on loopback and private networks, and
+  # plain http:// for them. Link-local stays blocked.
+  secretStoreAllowPrivate: false
 
 secrets:
-  # Name of a Secret you manage yourself. When set, the chart creates no Secret
-  # and the values below are ignored. It must hold these keys:
-  #   signing-key     FARSTAR_SIGNING_KEY     (read by control)
-  #   verify-key      FARSTAR_VERIFY_KEY      (read by relay and egress)
-  #   encryption-key  FARSTAR_ENCRYPTION_KEY  (read by control and egress)
-  #   database-url    FARSTAR_DATABASE_URL    (read by control and egress)
-  #   clickhouse-url  FARSTAR_CLICKHOUSE_URL  (optional, read by control)
+  # Name of one Secret you manage yourself, read by every mode. When set,
+  # the chart creates no Secret and the values below are ignored. It holds
+  # these keys; each mode reads only the ones listed for it:
+  #   signing-key      FARSTAR_SIGNING_KEY      control
+  #   verify-key       FARSTAR_VERIFY_KEY       relay, egress
+  #   encryption-keys  FARSTAR_ENCRYPTION_KEYS  control, egress (this or
+  #   encryption-key   FARSTAR_ENCRYPTION_KEY   control, egress  the other)
+  #   relay-peer-key   FARSTAR_RELAY_PEER_KEY   relay, while relay.peers.enabled
+  #   database-url     FARSTAR_DATABASE_URL     control, egress
   existingSecret: ""
+  # One Secret of your own per mode, with the keys above that the mode
+  # reads. Each one set wins over existingSecret for its mode. With one
+  # Secret per mode, a pod cannot read another mode's keys.
+  existingSecrets:
+    control: ""
+    relay: ""
+    egress: ""
+  # Without existing Secrets the chart creates one Secret per mode, holding
+  # only the keys that mode reads. Changing a value restarts only the modes
+  # that read it: rotating the database URL does not restart the relay.
+  #
   # Base64 Ed25519 private key seed (32 bytes). Create with `farstar keygen`.
   signingKey: ""
   # Base64 Ed25519 public key that belongs to the signing key. The modes run
   # in separate pods here, so it cannot be derived and must be given.
   verifyKey: ""
-  # Base64 32-byte key that encrypts stored provider credentials and secrets.
+  # FARSTAR_ENCRYPTION_KEYS: comma-separated id:base64key entries, the
+  # primary first (docs/secrets.md). `farstar keygen` prints one.
+  encryptionKeys: ""
+  # FARSTAR_ENCRYPTION_KEY: the single key of earlier releases. Alone it
+  # keeps working; next to encryptionKeys it only decrypts values written
+  # before key IDs existed. Set this or encryptionKeys, or both.
   encryptionKey: ""
+  # FARSTAR_RELAY_PEER_KEY: key the relay replicas share to sign the
+  # requests they forward to each other. Base64, at least 32 bytes
+  # (`openssl rand -base64 32`). Required while relay.peers.enabled.
+  relayPeerKey: ""
   # Postgres connection string.
   databaseUrl: ""
-  # Optional ClickHouse URL for usage and probe data.
-  clickhouseUrl: ""
 
 serviceAccount:
+  # One ServiceAccount per mode, <release>-farstar-<mode>. No pod mounts its
+  # token: Farstar does not call the Kubernetes API.
   create: true
-  # Defaults to the release's full name when create is true, else "default".
+  # Use this one existing ServiceAccount for every mode instead.
   name: ""
   annotations: {}
+
+# The writable /tmp of every pod (an emptyDir). The size limit keeps a pod
+# that fills it from filling the node's disk; the pod is evicted instead.
+tmpVolume:
+  sizeLimit: 256Mi
 
 # Applied to every pod. The image runs as the non-root user 65532.
 podSecurityContext:
@@ -98,6 +135,11 @@ control:
   # Seconds to wait before shutdown starts, so load balancers stop sending
   # new requests to the pod first.
   preStopSleepSeconds: 5
+  # Set exactly one of maxUnavailable and minAvailable.
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+    minAvailable: ""
   podAnnotations: {}
   podLabels: {}
   extraEnv: []
@@ -110,9 +152,17 @@ control:
 # serves the sandbox API and preview URLs. Needs no database.
 relay:
   enabled: true
-  # Before raising this, check that your Farstar version routes a request to
-  # the relay replica that holds the sandbox's tunnel.
+  # More than one replica needs relay.peers.enabled, so a request that
+  # reaches a replica without the sandbox's tunnel is forwarded to the one
+  # that has it.
   replicaCount: 1
+  peers:
+    # A headless Service, <release>-farstar-relay-peers, lists every relay
+    # pod, ready or not, and is set as FARSTAR_RELAY_PEER_DNS. Replicas find
+    # each other through it. Keep it on even with one replica: during a
+    # rolling update the old and the new pod run side by side. Needs
+    # secrets.relayPeerKey. Peers talk plain HTTP inside the cluster.
+    enabled: true
   service:
     type: ClusterIP
     port: 8081
@@ -155,8 +205,11 @@ egress:
   enabled: true
   replicaCount: 1
   service:
-    # Sandboxes must reach the egress proxy from outside the cluster. Use the
-    # egress ingress below, or set this to LoadBalancer.
+    # Sandboxes must reach the egress proxy from outside the cluster. It is
+    # a forward proxy (HTTP CONNECT), which an HTTP Ingress cannot carry:
+    # set this to LoadBalancer (a plain TCP or TLS-terminating load
+    # balancer), or route TCP to it with a Gateway API TCPRoute, and point
+    # config.egressPublicUrl at that address.
     type: ClusterIP
     port: 8082
     annotations: {}
@@ -168,6 +221,10 @@ egress:
       memory: 512Mi
   terminationGracePeriodSeconds: 60
   preStopSleepSeconds: 5
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+    minAvailable: ""
   podAnnotations: {}
   podLabels: {}
   extraEnv: []
@@ -217,9 +274,30 @@ ingress:
     # Secret with a wildcard certificate for *.<previewDomain>.
     previewTlsSecretName: ""
 
-  # Egress proxy. Off by default.
+  # The egress proxy is not served through an Ingress: an HTTP Ingress
+  # answers HTTP CONNECT itself instead of passing it on. Setting
+  # ingress.egress.enabled fails the install; see egress.service.
   egress:
     enabled: false
-    host: ""
-    annotations: {}
-    tlsSecretName: ""
+
+# NetworkPolicies, one per mode. Off by default, because the right sources
+# depend on your ingress controller and load balancers. When on:
+#   - each mode accepts connections only on its own port, from the sources
+#     listed in its `from` (Kubernetes NetworkPolicyPeer entries; empty
+#     means from anywhere, as a public port reached through a load balancer
+#     needs);
+#   - the relay also accepts its peers, and may connect only to DNS and to
+#     the other relay pods: it never opens connections elsewhere;
+#   - control and egress may connect anywhere unless `egressTo` lists
+#     NetworkPolicyEgressRule entries: they need the database, the sandbox
+#     providers' APIs and, for egress, every host sandboxes may reach.
+networkPolicy:
+  enabled: false
+  control:
+    from: []
+    egressTo: []
+  relay:
+    from: []
+  egress:
+    from: []
+    egressTo: []

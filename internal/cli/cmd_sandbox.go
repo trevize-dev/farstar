@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -97,6 +98,26 @@ no secret is sent to those hosts.`,
 	}
 }
 
+// nonEmptyFlags fails when one of the named flags was given with an empty
+// value, which would otherwise read as "not given" further down.
+func nonEmptyFlags(fs *flag.FlagSet, names ...string) error {
+	var err error
+	fs.Visit(func(f *flag.Flag) {
+		if err != nil {
+			return
+		}
+		for _, n := range names {
+			if f.Name == n && strings.TrimSpace(f.Value.String()) == "" {
+				err = usagef("--%s needs a value", n)
+			}
+		}
+	})
+	return err
+}
+
+// maxListPages bounds how many pages 'farstar list' follows.
+const maxListPages = 10000
+
 // resourceFlags registers --cpu, --memory, --disk and --gpu.
 type resourceFlags struct {
 	cpu    float64
@@ -117,6 +138,12 @@ func (r *resourceFlags) register(fs *flag.FlagSet) {
 func (r *resourceFlags) proto() (*farstarv1.Resources, error) {
 	if r.cpu < 0 || r.memory < 0 || r.disk < 0 {
 		return nil, usagef("--cpu, --memory and --disk must not be negative")
+	}
+	if math.IsNaN(r.cpu) || math.IsInf(r.cpu, 0) {
+		return nil, usagef("--cpu must be a number of cores")
+	}
+	if r.memory > math.MaxInt32 || r.disk > math.MaxInt32 {
+		return nil, usagef("--memory and --disk must be at most %d", math.MaxInt32)
 	}
 	if r.cpu == 0 && r.memory == 0 && r.disk == 0 && r.gpu == "" {
 		return nil, nil
@@ -206,6 +233,9 @@ func runCreate(ctx context.Context, a *app, c *command, args []string) error {
 	if err := exactArgs(c, pos, 0); err != nil {
 		return err
 	}
+	if err := nonEmptyFlags(fs, "image", "snapshot", "environment", "pool", "region"); err != nil {
+		return err
+	}
 	if *lifetime < 0 || *autoStop < 0 {
 		return usagef("--lifetime and --auto-stop must not be negative")
 	}
@@ -290,6 +320,7 @@ func runList(ctx context.Context, a *app, c *command, args []string) error {
 	}
 	out := &farstarv1.ListSandboxesResponse{}
 	pageToken := ""
+	seen := map[string]bool{}
 	for {
 		resp, err := api.sandboxes.ListSandboxes(ctx, connect.NewRequest(&farstarv1.ListSandboxesRequest{
 			Labels:            labels.m,
@@ -304,6 +335,11 @@ func runList(ctx context.Context, a *app, c *command, args []string) error {
 		if pageToken == "" {
 			break
 		}
+		// A server that hands out a token twice would loop forever.
+		if seen[pageToken] || len(seen) >= maxListPages {
+			return failf("unavailable", "the server's sandbox listing does not end (page token repeated or more than %d pages)", maxListPages)
+		}
+		seen[pageToken] = true
 	}
 	if a.json {
 		return a.printJSON(out)
@@ -415,16 +451,13 @@ func runStart(ctx context.Context, a *app, c *command, args []string) error {
 
 func runSnapshot(ctx context.Context, a *app, c *command, args []string) error {
 	fs := a.flagSet(c)
-	name := fs.String("name", "", "Snapshot `name` (required)")
+	name := fs.String("name", "", "Snapshot `name` (default: the snapshot's ID)")
 	pos, _, err := a.parse(c, fs, args, false)
 	if err != nil {
 		return err
 	}
 	if err := exactArgs(c, pos, 1); err != nil {
 		return err
-	}
-	if *name == "" {
-		return usagef("--name is required")
 	}
 	api, err := a.api()
 	if err != nil {

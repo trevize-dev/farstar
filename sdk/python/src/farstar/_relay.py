@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import binascii
+import codecs
 import math
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Mapping, Optional, Sequence, Union
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import quote, urlencode
 
 from ._wire import Duration, JSONValue, dumps, duration_seconds, get_float, get_str, loads_object
@@ -88,6 +90,41 @@ def websocket_url(http_url: str) -> str:
     raise FarstarError(f"relay URL must start with http:// or https://: {http_url!r}")
 
 
+_SANDBOX_ID = re.compile(r"^[a-z0-9]{6,40}$")
+_DNS_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def parse_preview_domain(domain: str) -> Tuple[Optional[str], str]:
+    """Splits a preview domain into its scheme (if written) and host.
+
+    The host must be a plain hostname with an optional port. Anything else
+    (userinfo, a path, a query, a fragment) could send a preview link, and
+    the token in it, to another host, so it is refused with ValueError.
+    """
+    text = domain.strip().lower()
+    scheme: Optional[str] = None
+    for candidate in ("https", "http"):
+        if text.startswith(candidate + "://"):
+            scheme = candidate
+            text = text[len(candidate) + 3 :]
+            break
+    text = text.rstrip("/")
+    name, colon, port = text.rpartition(":")
+    if not colon:
+        name, port = text, ""
+    name = name.strip(".")
+    valid_name = 0 < len(name) <= 253 and all(_DNS_LABEL.match(p) for p in name.split("."))
+    valid_port = not colon or (
+        port.isascii() and port.isdigit() and len(port) <= 5 and 1 <= int(port) <= 65535
+    )
+    if not valid_name or not valid_port:
+        raise ValueError(
+            f"invalid preview domain {domain!r}: use a hostname such as 'preview.example.com', "
+            "optionally with a port"
+        )
+    return scheme, f"{name}:{port}" if colon else name
+
+
 def preview_url(
     sandbox_id: str,
     preview_domain: str,
@@ -95,7 +132,7 @@ def preview_url(
     token: Optional[str] = None,
     scheme: str = "https",
 ) -> str:
-    if isinstance(port, bool) or not 1 <= port <= 65535:
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise ValueError(f"port must be 1-65535, got {port!r}")
     if scheme not in ("https", "http"):
         raise ValueError(f"preview_scheme must be 'https' or 'http', got {scheme!r}")
@@ -104,18 +141,27 @@ def preview_url(
             "the preview domain of this sandbox is unknown; previews may be disabled on the "
             "relay, or pass preview_domain= to Sandbox.connect()"
         )
-    url = f"{scheme}://{port}-{sandbox_id}.{preview_domain.strip('.')}"
+    if not _SANDBOX_ID.match(sandbox_id):
+        raise ValueError(f"invalid sandbox ID {sandbox_id!r}")
+    # A scheme written into the preview domain itself wins, as in the TypeScript SDK.
+    written, host = parse_preview_domain(preview_domain)
+    url = f"{written or scheme}://{port}-{sandbox_id}.{host}"
     if token:
         url += "/?" + urlencode({PREVIEW_TOKEN_PARAM: token})
     return url
 
 
+# Error messages taken from a response body are cut to this many characters, so
+# an HTML error page or a huge body does not end up in logs and tracebacks.
+_MAX_ERROR = 500
+
+
 def response_error(status: int, body: bytes, *, token_expired: bool = False) -> APIError:
     """The error for a non-2xx relay response: ``{"error": "..."}`` or plain text."""
-    message = get_str(loads_object(body), "error")
+    message = get_str(loads_object(body), "error")[:_MAX_ERROR]
     if not message:
-        message = body.decode("utf-8", errors="replace").strip() or f"HTTP {status}"
-    return relay_error(message, status=status, token_expired=token_expired)
+        message = body[: _MAX_ERROR * 4].decode("utf-8", errors="replace").strip()[:_MAX_ERROR]
+    return relay_error(message or f"HTTP {status}", status=status, token_expired=token_expired)
 
 
 def file_mode(mode: int) -> str:
@@ -198,6 +244,12 @@ class ExecStreamDecoder:
     def __init__(self) -> None:
         self._buffer = bytearray()
         self.finished = False
+        # One incremental decoder per stream, so a codepoint split across
+        # two chunks decodes whole in ``event.text``.
+        self._text = {
+            "stdout": codecs.getincrementaldecoder("utf-8")(errors="replace"),
+            "stderr": codecs.getincrementaldecoder("utf-8")(errors="replace"),
+        }
 
     def feed(self, chunk: bytes) -> List[ExecEvent]:
         self._buffer += chunk
@@ -208,9 +260,7 @@ class ExecStreamDecoder:
                 break
             line = bytes(self._buffer[:newline])
             del self._buffer[: newline + 1]
-            event = self._decode(line)
-            if event is not None:
-                events.append(event)
+            self._emit(events, self._decode(line))
         return events
 
     def close(self) -> List[ExecEvent]:
@@ -220,9 +270,7 @@ class ExecStreamDecoder:
             # A final line without a trailing newline.
             line = bytes(self._buffer)
             self._buffer.clear()
-            event = self._decode(line)
-            if event is not None:
-                events.append(event)
+            self._emit(events, self._decode(line))
         if not self.finished:
             raise ExecError("the exec stream ended without an exit event")
         return events
@@ -250,8 +298,28 @@ class ExecStreamDecoder:
             self.finished = True
             return event
         if event.type in ("stdout", "stderr"):
-            return event
+            return ExecEvent(
+                type=event.type,
+                data=event.data,
+                decoded=self._text[event.type].decode(event.data),
+            )
         return None  # an event type this SDK version does not know
+
+    def _emit(self, events: List[ExecEvent], event: Optional[ExecEvent]) -> None:
+        if event is None:
+            return
+        if event.type == "exit":
+            events.extend(self._flush())
+        events.append(event)
+
+    def _flush(self) -> List[ExecEvent]:
+        """Text the decoders still hold: a codepoint cut off by the end of output."""
+        out: List[ExecEvent] = []
+        for kind, decoder in self._text.items():
+            rest = decoder.decode(b"", final=True)
+            if rest:
+                out.append(ExecEvent(type=kind, data=b"", decoded=rest))
+        return out
 
 
 class ExecCollector:

@@ -40,6 +40,9 @@ type Config struct {
 	// logs, and where workloads drop keep-alive hold files (StateDir/holds).
 	// Empty keeps nothing: supervised processes then end with the agent.
 	StateDir string
+	// MaxUploadBytes is the largest file PUT /v1/files accepts. Zero means
+	// DefaultMaxUpload.
+	MaxUploadBytes int64
 }
 
 // Run keeps the agent connected to the relay until ctx is cancelled,
@@ -63,7 +66,9 @@ func Run(ctx context.Context, cfg Config) error {
 		holds = filepath.Join(cfg.StateDir, "holds")
 		_ = os.MkdirAll(holds, 0o777)
 	}
-	h := newHandler(cfg.Version, st, newActivity(holds), sup)
+	h, closeHandler := newHandler(cfg.Version, st, newActivity(holds), sup, cfg.MaxUploadBytes)
+	// The desktop's processes end with the agent.
+	defer closeHandler()
 	var wg sync.WaitGroup
 	for _, class := range []string{ClassControl, ClassData} {
 		wg.Add(1)
@@ -73,6 +78,7 @@ func Run(ctx context.Context, cfg Config) error {
 		}()
 	}
 	wg.Wait()
+	st.catchUp.Wait()
 	return ctx.Err()
 }
 
@@ -107,11 +113,12 @@ func serveOnce(ctx context.Context, cfg Config, st *state, class string, h http.
 	url := strings.TrimRight(cfg.RelayURL, "/") + "/agent/connect?class=" + class
 	// Always the current token: it may have been replaced since the last
 	// connection (see token.go).
-	sess, err := tunnel.Dial(dialCtx, url, http.Header{"Authorization": {"Bearer " + st.currentToken()}})
+	tok := st.currentToken()
+	sess, err := tunnel.Dial(dialCtx, url, http.Header{"Authorization": {"Bearer " + tok}})
 	if err != nil {
 		return err
 	}
-	st.addTunnel(class, sess)
+	st.addTunnel(class, sess, tok)
 	defer st.removeTunnel(class, sess)
 	cfg.Logger.Info("connected to relay", "class", class)
 	stop := context.AfterFunc(ctx, func() { _ = sess.Close() })

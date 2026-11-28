@@ -18,6 +18,13 @@ import type * as Neon from '@alchemy.run/neon'
 /** The Cloudflare zone every stage publishes its DNS records in. */
 export const ZONE_NAME = 'farstar.sh'
 
+/**
+ * The Cloudflare zone sandbox ports are served under. It is a separate
+ * registrable domain, so code running in a sandbox can never set or read
+ * cookies of the site or the API.
+ */
+export const RUN_ZONE_NAME = 'farstar.run'
+
 /** Stack name: the namespace of every stage's state and physical names. */
 export const STACK_NAME = 'farstar'
 
@@ -49,7 +56,7 @@ export interface Hostnames {
   readonly relay: string
   /** Egress secret proxy, e.g. `egress.farstar.sh`. */
   readonly egress: string
-  /** `FARSTAR_PREVIEW_DOMAIN`, e.g. `preview.farstar.sh`. */
+  /** `FARSTAR_PREVIEW_DOMAIN`, e.g. `farstar.run`. */
   readonly previewDomain: string
   /** Wildcard hostname the relay serves previews on, `*.<previewDomain>`. */
   readonly previewWildcard: string
@@ -144,7 +151,8 @@ export const stageKind = (stage: string): StageKind => {
 const hostnamesFor = (stage: string, kind: StageKind): Hostnames => {
   const base =
     kind === 'prod' ? ZONE_NAME : `${stageLabel(stage)}.stage.${ZONE_NAME}`
-  const previewDomain = `preview.${base}`
+  const previewDomain =
+    kind === 'prod' ? RUN_ZONE_NAME : `${stageLabel(stage)}.stage.${RUN_ZONE_NAME}`
   return {
     control: `api.${base}`,
     relay: `relay.${base}`,
@@ -171,12 +179,15 @@ export const stageConfig = (stage: string): StageConfig => {
       kind,
       retainData: true,
       hostnames,
-      // Two instances in one region, next to the database.
-      control: { regions: [HOME_REGION], countPerRegion: 2, size: MEDIUM },
-      // Two per region, so a rolling deploy always leaves one Machine in
-      // every region holding tunnels while the other restarts.
-      relay: { regions: EDGE_REGIONS, countPerRegion: 2, size: RELAY },
-      egress: { regions: EDGE_REGIONS, countPerRegion: 2, size: MEDIUM },
+      // The first shape of prod: one region, one Machine per role. A deploy
+      // restarts each role once and drops open tunnels for a moment. Grow
+      // it when there are users: two control instances next to the
+      // database, and two relay and egress Machines in each of
+      // EDGE_REGIONS (a relay stage with more than one Machine also needs
+      // FARSTAR_RELAY_PEER_KEY).
+      control: single(MEDIUM),
+      relay: single(RELAY),
+      egress: single(MEDIUM),
       database: {
         region: HOME_DATABASE_REGION,
         pgVersion: 17,

@@ -59,6 +59,7 @@ type fakeE2B struct {
 	envdNotReady int
 	execs        []fakeExec
 	files        map[string]fakeFile // "sandboxID:path"
+	dirs         []string            // staging directories, "sandboxID:path"
 	// run handles commands the built-in interpreter does not know.
 	run func(req startRequest) fakeResult
 }
@@ -84,6 +85,7 @@ type fakeResult struct {
 	errMessage     string
 	cut            bool // drop the connection after the start event
 	hang           bool // never finish; wait for the client to go away
+	endError       string
 }
 
 func newFake(t *testing.T) (*fakeE2B, *Driver) {
@@ -440,6 +442,9 @@ func (f *fakeE2B) serveStart(w http.ResponseWriter, r *http.Request, id string) 
 	if res.signaled {
 		end["status"] = "signal: killed"
 	}
+	if res.endError != "" {
+		end["error"] = res.endError
+	}
 	if res.exitCode != 0 {
 		// proto3 JSON omits zero values, so a zero exit code is absent.
 		end["exitCode"] = res.exitCode
@@ -463,6 +468,28 @@ func (f *fakeE2B) interpret(id string, req startRequest) fakeResult {
 			}
 		}
 		return fakeResult{stderr: "chmod: no such file\n", exitCode: 1}
+	case "sh":
+		// The fixed scripts of a private WriteFile: argv is
+		// -c SCRIPT farstar-write ARGS...
+		if len(args) >= 3 && args[0] == "-c" {
+			rest := args[3:]
+			switch {
+			case args[1] == writePrepareScript && len(rest) == 1:
+				f.dirs = append(f.dirs, id+":"+rest[0])
+				return fakeResult{}
+			case args[1] == writeFinishScript && len(rest) == 4:
+				file, ok := f.files[id+":"+rest[1]]
+				if !ok {
+					return fakeResult{stderr: "chmod: no such file\n", exitCode: 1}
+				}
+				file.mode = rest[0]
+				delete(f.files, id+":"+rest[1])
+				f.files[id+":"+rest[2]] = file
+				return fakeResult{}
+			}
+		}
+	case "rm":
+		return fakeResult{}
 	case "cat":
 		if len(args) == 1 {
 			if file, ok := f.files[id+":"+args[0]]; ok {

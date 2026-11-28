@@ -101,4 +101,76 @@ describe("terminal", () => {
     const sandbox = Farstar.connect({ id: SANDBOX, relayUrl: url, token: "bad" });
     await expect(sandbox.terminal()).rejects.toMatchObject({ code: "unavailable" });
   });
+
+  it("retries once with a fresh token when the first one is refused", async () => {
+    let refreshed = 0;
+    const sandbox = Farstar.connect({
+      id: SANDBOX,
+      relayUrl: url,
+      token: "bad",
+      refreshToken: async () => {
+        refreshed++;
+        return "good";
+      },
+    });
+    const term = await sandbox.terminal();
+    expect(refreshed).toBe(1);
+    expect(received.url).toContain("token=good");
+    term.close();
+  });
+
+  it("splits large input into frames the agent accepts", async () => {
+    const sandbox = Farstar.connect({ id: SANDBOX, relayUrl: url, token: "good" });
+    const term = await sandbox.terminal();
+    term.write(new Uint8Array(600 * 1024).fill(97));
+    await expect.poll(() => received.binary.length).toBe(3);
+    expect(received.binary.map((b) => b.length)).toEqual([256 * 1024, 256 * 1024, 88 * 1024]);
+    term.close();
+  });
+
+  it("rejects sizes the agent cannot take", async () => {
+    const sandbox = Farstar.connect({ id: SANDBOX, relayUrl: url, token: "good" });
+    for (const cols of [0, -1, 1.5, 70000, Number.NaN]) {
+      await expect(sandbox.terminal({ cols }), String(cols)).rejects.toMatchObject({ code: "invalid_argument" });
+    }
+    const term = await sandbox.terminal();
+    expect(() => term.resize(0, 24)).toThrow(FarstarError);
+    term.close();
+  });
+
+  it("keeps only the newest output for a listener that comes late", async () => {
+    const sandbox = Farstar.connect({ id: SANDBOX, relayUrl: url, token: "good" });
+    const term = await sandbox.terminal();
+    // The fake agent echoes input upper-cased: 3 MiB of output nobody listens to.
+    for (let i = 0; i < 12; i++) term.write(new Uint8Array(256 * 1024).fill(97));
+    await expect.poll(() => received.binary.length).toBe(12);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    let kept = 0;
+    term.onData((data) => (kept += data.length));
+    expect(kept).toBeLessThanOrEqual(1024 * 1024 + 256 * 1024);
+    expect(kept).toBeGreaterThan(0);
+    term.close();
+  });
+
+  it("keeps delivering output and the exit after a listener throws", async () => {
+    const errors: unknown[] = [];
+    const onError = (err: unknown): void => {
+      errors.push(err);
+    };
+    process.on("uncaughtException", onError);
+    try {
+      const sandbox = Farstar.connect({ id: SANDBOX, relayUrl: url, token: "good" });
+      const term = await sandbox.terminal();
+      let calls = 0;
+      term.onData(() => {
+        calls++;
+        throw new Error("listener broke");
+      });
+      term.write("exit\n");
+      expect(await term.wait()).toBe(7);
+      expect(calls).toBeGreaterThan(1);
+    } finally {
+      process.off("uncaughtException", onError);
+    }
+  });
 });

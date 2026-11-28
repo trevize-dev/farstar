@@ -68,6 +68,24 @@ type app struct {
 	runCtx context.Context
 	// sshTunnels holds the SSH tunnel of an SSH login, by host.
 	sshTunnels map[string]*sshTunnel
+
+	warnMu sync.Mutex
+	warned map[string]bool
+}
+
+// warnOnce prints a warning to stderr the first time key is seen in this
+// process.
+func (a *app) warnOnce(key, format string, args ...any) {
+	a.warnMu.Lock()
+	defer a.warnMu.Unlock()
+	if a.warned[key] {
+		return
+	}
+	if a.warned == nil {
+		a.warned = map[string]bool{}
+	}
+	a.warned[key] = true
+	fmt.Fprintf(a.stderr, "farstar: warning: "+format+"\n", args...)
 }
 
 // command is one leaf command such as "create" or "connections add".

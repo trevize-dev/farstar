@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"farstar.sh/farstar/internal/agentapi"
@@ -29,13 +30,23 @@ func NewHandler(version string) http.Handler {
 	if err != nil {
 		panic(err)
 	}
-	return newHandler(version, nil, newActivity(""), sup)
+	h, _ := newHandler(version, nil, newActivity(""), sup, 0)
+	return h
 }
 
+// DefaultMaxUpload is the largest file PUT /v1/files accepts unless the agent
+// is configured otherwise (Config.MaxUploadBytes).
+const DefaultMaxUpload int64 = 2 << 30
+
 // newHandler is NewHandler for a running agent: st, when set, lets the
-// control plane replace the agent's token through PUT /v1/token.
-func newHandler(version string, st *state, act *activity, sup *supervisor) http.Handler {
-	h := &handler{version: version, state: st}
+// control plane replace the agent's token through PUT /v1/token. maxUpload
+// bounds uploads; 0 means DefaultMaxUpload. The returned function stops what
+// the handler started on its own, the desktop.
+func newHandler(version string, st *state, act *activity, sup *supervisor, maxUpload int64) (http.Handler, func()) {
+	if maxUpload <= 0 {
+		maxUpload = DefaultMaxUpload
+	}
+	h := &handler{version: version, state: st, maxUpload: maxUpload}
 	act.mu.Lock()
 	act.busyFn = sup.busy
 	act.mu.Unlock()
@@ -59,14 +70,16 @@ func newHandler(version string, st *state, act *activity, sup *supervisor) http.
 	mux.HandleFunc("PUT /v1/files", h.putFile)
 	mux.HandleFunc("DELETE /v1/files", h.deleteFile)
 	mux.HandleFunc("GET /v1/files/list", h.listFiles)
-	registerDesktop(mux)
-	return act.track(mux)
+	dm := registerDesktop(mux)
+	return act.track(mux), dm.Close
 }
 
 type handler struct {
 	version string
 	// state is nil when the handler is not part of a running agent.
 	state *state
+	// maxUpload is the largest file putFile accepts, in bytes.
+	maxUpload int64
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -110,12 +123,38 @@ func fileError(w http.ResponseWriter, err error) {
 	}
 }
 
+// pseudoFS lists where the kernel serves generated files. Their reported size
+// says nothing about their content: most files in /proc report 0 bytes, and
+// files in /sys report a page.
+var pseudoFS = []string{"/proc", "/sys"}
+
+// sizeIsReliable reports whether the size of the regular file at p (already
+// cleaned) can go into Content-Length.
+func sizeIsReliable(p string, size int64) bool {
+	if size == 0 {
+		// Empty, or generated: stream it and let the end of the body tell.
+		return false
+	}
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		p = real
+	}
+	for _, dir := range pseudoFS {
+		if p == dir || strings.HasPrefix(p, dir+"/") {
+			return false
+		}
+	}
+	return true
+}
+
 func (h *handler) getFile(w http.ResponseWriter, r *http.Request) {
 	p, ok := absPath(w, r)
 	if !ok {
 		return
 	}
-	f, err := os.Open(p)
+	// O_NONBLOCK: opening a FIFO without a writer would otherwise block
+	// until one appears. It changes nothing for regular files, which are all
+	// that is served.
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		fileError(w, err)
 		return
@@ -126,12 +165,16 @@ func (h *handler) getFile(w http.ResponseWriter, r *http.Request) {
 		fileError(w, err)
 		return
 	}
-	if st.IsDir() {
+	switch {
+	case st.IsDir():
 		writeError(w, http.StatusBadRequest, "path is a directory")
+		return
+	case !st.Mode().IsRegular():
+		writeError(w, http.StatusBadRequest, "path is not a regular file")
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	if st.Mode().IsRegular() {
+	if sizeIsReliable(p, st.Size()) {
 		w.Header().Set("Content-Length", strconv.FormatInt(st.Size(), 10))
 	}
 	_, _ = io.Copy(w, f)
@@ -151,6 +194,11 @@ func (h *handler) putFile(w http.ResponseWriter, r *http.Request) {
 		}
 		mode = fs.FileMode(v).Perm()
 	}
+	if r.ContentLength > h.maxUpload {
+		writeError(w, http.StatusRequestEntityTooLarge, tooLarge(h.maxUpload))
+		return
+	}
+	body := http.MaxBytesReader(w, r.Body, h.maxUpload)
 	dir := filepath.Dir(p)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		fileError(w, err)
@@ -164,8 +212,12 @@ func (h *handler) putFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer os.Remove(tmp.Name())
-	if _, err := io.Copy(tmp, r.Body); err != nil {
+	if _, err := io.Copy(tmp, body); err != nil {
 		tmp.Close()
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			writeError(w, http.StatusRequestEntityTooLarge, tooLarge(h.maxUpload))
+			return
+		}
 		writeError(w, http.StatusBadRequest, "upload interrupted: "+err.Error())
 		return
 	}
@@ -180,13 +232,28 @@ func (h *handler) putFile(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func tooLarge(limit int64) string {
+	return "the file is larger than this agent accepts (" + strconv.FormatInt(limit, 10) + " bytes)"
+}
+
+// systemDirs are the top-level directories DELETE /v1/files refuses to
+// remove, along with "/" itself. They are a guard against mistakes, not a
+// security boundary: a files token can still delete anything under them.
+var systemDirs = map[string]bool{
+	"/bin": true, "/boot": true, "/dev": true, "/etc": true, "/home": true,
+	"/lib": true, "/lib32": true, "/lib64": true, "/libx32": true, "/media": true,
+	"/mnt": true, "/opt": true, "/proc": true, "/root": true, "/run": true,
+	"/sbin": true, "/snap": true, "/srv": true, "/sys": true, "/tmp": true,
+	"/usr": true, "/var": true,
+}
+
 func (h *handler) deleteFile(w http.ResponseWriter, r *http.Request) {
 	p, ok := absPath(w, r)
 	if !ok {
 		return
 	}
-	if p == "/" {
-		writeError(w, http.StatusBadRequest, "refusing to delete /")
+	if p == "/" || systemDirs[p] {
+		writeError(w, http.StatusBadRequest, "refusing to delete "+p)
 		return
 	}
 	if err := os.RemoveAll(p); err != nil {

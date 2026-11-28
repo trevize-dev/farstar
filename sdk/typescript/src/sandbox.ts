@@ -4,6 +4,7 @@ import { type Duration, durationSeconds, toProtoDuration } from "./duration.js";
 import { isArray, isObject } from "./encoding.js";
 import { FarstarError, WaitTimeoutError, fromConnectError } from "./errors.js";
 import { type ExecEvent, type ExecOptions, type ExecResult, exec, execStream } from "./exec.js";
+import { SandboxActivity, SandboxProcesses } from "./agent.js";
 import { SandboxFiles } from "./files.js";
 import type { Sandbox as PbSandbox, SandboxService } from "./gen/farstar/v1/farstar_pb.js";
 import { type FetchLike, RelayClient, type SandboxToken } from "./relay.js";
@@ -79,8 +80,13 @@ export interface WaitUntilRunningOptions {
 }
 
 /** Resolves after `ms`, or rejects with the signal's reason when it aborts first. */
-function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
+export function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
   return new Promise((resolve, reject) => {
+    // A signal that aborted already never fires "abort" again.
+    if (signal?.aborted === true) {
+      reject(signal.reason);
+      return;
+    }
     const onAbort = (): void => {
       clearTimeout(timer);
       reject(signal?.reason);
@@ -91,6 +97,39 @@ function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
     }, ms);
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+/** The sandbox ID format the relay accepts. */
+const SANDBOX_ID = /^[a-z0-9]{6,40}$/;
+
+/** One DNS label: letters, digits and inner hyphens. */
+const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/**
+ * Splits a preview domain into scheme and host, and checks that the host is
+ * a plain hostname with an optional port. Anything else (userinfo, a path, a
+ * query, a fragment) could send a preview link and the token in it to
+ * another host, so it is refused.
+ * @internal
+ */
+export function parsePreviewDomain(domain: string): { scheme: PreviewScheme | undefined; host: string } {
+  const lower = domain.trim().toLowerCase();
+  const match = /^(https?):\/\//.exec(lower);
+  const scheme: PreviewScheme | undefined = match?.[1] === "http" ? "http" : match?.[1] === "https" ? "https" : undefined;
+  const rest = (match === null ? lower : lower.slice(match[0].length)).replace(/\/+$/, "");
+  const colon = rest.lastIndexOf(":");
+  const name = (colon === -1 ? rest : rest.slice(0, colon)).replace(/^\.+|\.+$/g, "");
+  const port = colon === -1 ? undefined : rest.slice(colon + 1);
+  const labels = name.split(".");
+  const validName = name.length > 0 && name.length <= 253 && labels.every((l) => DNS_LABEL.test(l));
+  const validPort = port === undefined || (/^\d{1,5}$/.test(port) && Number(port) >= 1 && Number(port) <= 65535);
+  if (!validName || !validPort) {
+    throw new FarstarError(
+      "invalid_argument",
+      `Invalid preview domain: "${domain}". Use a hostname such as "preview.example.com", optionally with a port.`,
+    );
+  }
+  return { scheme, host: port === undefined ? name : `${name}:${port}` };
 }
 
 /** @internal */
@@ -118,6 +157,10 @@ export class Sandbox {
   readonly id: string;
   /** Files inside the sandbox. */
   readonly files: SandboxFiles;
+  /** Processes the sandbox agent supervises (needs the exec scope). */
+  readonly processes: SandboxProcesses;
+  /** What keeps the sandbox busy, and keep-alive holds. */
+  readonly activity: SandboxActivity;
   private readonly relay: RelayClient;
   private readonly control: SandboxServiceClient | undefined;
   private details: SandboxInfo | undefined;
@@ -140,6 +183,17 @@ export class Sandbox {
       fetch: init.fetch,
     });
     this.files = new SandboxFiles(this.relay);
+    this.processes = new SandboxProcesses(this.relay);
+    this.activity = new SandboxActivity(this.relay);
+  }
+
+  /**
+   * A sandbox token that is valid now, minted or renewed when needed. For
+   * talking to the relay directly, such as a raw port-forward upgrade at
+   * `<relayUrl>/v1/sandboxes/<id>/agent/v1/dial?port=N`.
+   */
+  relayToken(): Promise<string> {
+    return this.relay.token();
   }
 
   /**
@@ -213,10 +267,12 @@ export class Sandbox {
         "This sandbox has no preview domain. Pass previewDomain to Farstar.connect, or check that the relay serves previews.",
       );
     }
+    if (!SANDBOX_ID.test(this.id)) {
+      throw new FarstarError("invalid_argument", `Invalid sandbox ID: "${this.id}".`);
+    }
     // A scheme written into the preview domain itself wins over the sandbox's.
-    const scheme = /^https?:\/\//.exec(this.domain)?.[0] ?? `${this.scheme}://`;
-    const host = this.domain.replace(/^https?:\/\//, "").replace(/^\.+|[./]+$/g, "");
-    const url = `${scheme}${port}-${this.id}.${host}`;
+    const { scheme, host } = parsePreviewDomain(this.domain);
+    const url = `${scheme ?? this.scheme}://${port}-${this.id}.${host}`;
     if (options.token !== true) return url;
     return this.createToken({ scopes: ["ports"], ttl: options.ttl }).then(
       ({ token }) => `${url}/?${new URLSearchParams({ farstar_token: token }).toString()}`,
@@ -270,6 +326,9 @@ export class Sandbox {
     const timeout = options.timeout ?? 300;
     const timeoutMs = durationSeconds(timeout) * 1000;
     const intervalMs = durationSeconds(options.interval ?? 1) * 1000;
+    if (intervalMs <= 0) {
+      throw new FarstarError("invalid_argument", "The interval must be longer than zero.");
+    }
     const control = this.controlPlane("waitUntilRunning");
     const signal = options.signal;
     const deadline = performance.now() + timeoutMs;
@@ -282,11 +341,14 @@ export class Sandbox {
         const detail = info.error === "" ? "" : `: ${info.error}`;
         throw new FarstarError("failed_precondition", `Sandbox ${this.id} is ${info.state}${detail}`);
       }
-      if (performance.now() + intervalMs > deadline) {
+      // Sleep until the next check, or only until the deadline, so the last
+      // check happens at the deadline instead of a whole interval early.
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
         const unit = typeof timeout === "number" ? "s" : "";
         throw new WaitTimeoutError(`Sandbox ${this.id} is still ${info.state} after ${timeout}${unit}.`);
       }
-      await sleep(intervalMs, signal);
+      await sleep(Math.min(intervalMs, remaining), signal);
     }
   }
 

@@ -730,8 +730,8 @@ func TestSandboxLifecycle(t *testing.T) {
 	if out := h.ok("", "snapshot", testSandbox, "--name", "before"); out != "snp0000001\n" {
 		t.Errorf("snapshot = %q", out)
 	}
-	if code, _, _ := h.run("", "snapshot", testSandbox); code != 2 {
-		t.Errorf("snapshot without --name: code=%d, want 2", code)
+	if code, _, stderr := h.run("", "create", "--snapshot", ""); code != 2 || !strings.Contains(stderr, "--snapshot needs a value") {
+		t.Errorf("create --snapshot \"\": code=%d stderr=%q, want a usage error", code, stderr)
 	}
 	snaps := decode[struct {
 		Snapshots []struct {
@@ -742,6 +742,10 @@ func TestSandboxLifecycle(t *testing.T) {
 	}](t, h.ok("", "snapshots", "--json"))
 	if len(snaps.Snapshots) != 1 || snaps.Snapshots[0].Name != "before" {
 		t.Errorf("snapshots --json = %+v", snaps)
+	}
+	// Without --name the server picks the name.
+	if out := h.ok("", "snapshot", testSandbox); strings.TrimSpace(out) == "" {
+		t.Errorf("snapshot without --name printed nothing")
 	}
 	h.ok("", "snapshots", "remove", "snp0000001")
 	if out := h.ok("", "snapshots", "list"); strings.Contains(out, "before") {
@@ -896,16 +900,33 @@ func TestCp(t *testing.T) {
 		t.Errorf("cp to stdout = %q", out)
 	}
 
-	// Directories are refused with a clear message, both ways.
-	for _, args := range [][]string{
-		{"cp", local, testSandbox + ":/tmp/x"},
-		{"cp", testSandbox + ":" + remote, filepath.Join(local, "dir-copy")},
-	} {
-		code, _, stderr := h.run("", args...)
-		if code != 1 || !strings.Contains(stderr, "directories are not supported yet") {
-			t.Errorf("%v: code=%d stderr=%q", args, code, stderr)
-		}
+	// Directories are copied recursively, both ways.
+	tree := filepath.Join(local, "tree")
+	for name, content := range map[string]string{"a.txt": "A", "sub/b.txt": "BB", "sub/deeper/c.txt": "CCC"} {
+		writeFile(t, filepath.Join(tree, name), content)
 	}
+	if err := os.Symlink("a.txt", filepath.Join(tree, "link")); err != nil {
+		t.Fatal(err)
+	}
+	upDir := decode[cpResult](t, h.ok("", "cp", tree, testSandbox+":"+filepath.Join(remote, "trees")+"/", "--json"))
+	if upDir.Bytes != 6 || upDir.Destination != testSandbox+":"+filepath.Join(remote, "trees", "tree") {
+		t.Errorf("directory upload result = %+v", upDir)
+	}
+	if got := readFile(t, filepath.Join(remote, "trees", "tree", "sub", "deeper", "c.txt")); got != "CCC" {
+		t.Errorf("uploaded tree file = %q", got)
+	}
+	if target, err := os.Readlink(filepath.Join(remote, "trees", "tree", "link")); err != nil || target != "a.txt" {
+		t.Errorf("uploaded symlink = %q, %v", target, err)
+	}
+	dirBack := filepath.Join(local, "dir-copy")
+	h.ok("", "cp", testSandbox+":"+filepath.Join(remote, "trees", "tree"), dirBack)
+	if got := readFile(t, filepath.Join(dirBack, "sub", "b.txt")); got != "BB" {
+		t.Errorf("downloaded tree file = %q", got)
+	}
+	if leftovers, _ := filepath.Glob("/tmp/.farstar-cp-*"); len(leftovers) != 0 {
+		t.Errorf("temporary archives left in the sandbox: %v", leftovers)
+	}
+
 	code, stdout, stderr := h.run("", "cp", testSandbox+":"+filepath.Join(remote, "missing"), filepath.Join(local, "missing"), "--json")
 	if e := decode[jsonError](t, stderr); code != 1 || stdout != "" || e.Error.Code != "not_found" {
 		t.Errorf("missing remote file: code=%d err=%+v", code, e)

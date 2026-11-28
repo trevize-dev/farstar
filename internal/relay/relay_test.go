@@ -32,6 +32,9 @@ const (
 	previewDomain = "preview.test"
 )
 
+// peerKey is the replicas' shared key in tests.
+var peerKey = bytes.Repeat([]byte("k"), relay.MinPeerKeyBytes)
+
 type env struct {
 	t     *testing.T
 	priv  ed25519.PrivateKey
@@ -536,12 +539,13 @@ func TestRequestsReachTheReplicaHoldingTheTunnel(t *testing.T) {
 	}
 
 	// Replica A holds the agent's tunnel; replica B receives the client.
-	a := httptest.NewServer(relay.New(relay.Config{PublicKey: pub, PreviewDomain: previewDomain}))
+	a := httptest.NewServer(relay.New(relay.Config{PublicKey: pub, PreviewDomain: previewDomain, PeerKey: peerKey}))
 	defer a.Close()
 	var probes int
 	b := httptest.NewServer(relay.New(relay.Config{
 		PublicKey:     pub,
 		PreviewDomain: previewDomain,
+		PeerKey:       peerKey,
 		Peers: func(context.Context) []string {
 			probes++
 			return []string{"http://127.0.0.1:1", a.URL} // one dead peer, one live
@@ -843,11 +847,11 @@ func TestDesktopViewerLink(t *testing.T) {
 	// page's relative URLs stay below the stream.
 	link := strings.Replace(agentapi.DesktopViewerLink(e.relay.URL, sandbox, viewTok), "/stream/?", "/stream?stats&", 1)
 	resp := fetch(t, "GET", link, nil)
-	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != base+"stream/?stats=" {
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != base+"stream/?stats" {
 		t.Fatalf("viewer link: status = %d, location = %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
 	cookies := resp.Cookies()
-	if len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].Path != base || cookies[0].SameSite != http.SameSiteLaxMode || cookies[0].Value != viewTok {
+	if len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].Path != base+"stream/" || cookies[0].SameSite != http.SameSiteLaxMode || cookies[0].Value != viewTok {
 		t.Fatalf("viewer link: cookies = %+v", cookies)
 	}
 	withCookie := func(r *http.Request) { r.AddCookie(cookies[0]) }
@@ -1002,9 +1006,9 @@ func TestDesktopAcrossReplicas(t *testing.T) {
 		return tok
 	}
 	// Replica A holds the agent's tunnels; the browser reaches replica B.
-	a := httptest.NewServer(relay.New(relay.Config{PublicKey: pub}))
+	a := httptest.NewServer(relay.New(relay.Config{PublicKey: pub, PeerKey: peerKey}))
 	defer a.Close()
-	b := httptest.NewServer(relay.New(relay.Config{PublicKey: pub, Peers: func(context.Context) []string { return []string{a.URL} }}))
+	b := httptest.NewServer(relay.New(relay.Config{PublicKey: pub, PeerKey: peerKey, Peers: func(context.Context) []string { return []string{a.URL} }}))
 	defer b.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -221,7 +221,7 @@ func runT3(ctx context.Context, a *app, c *command, args []string) error {
 		return err
 	}
 	s := &t3Session{
-		oc:   &opencodeSession{a: a, opts: opencodeOptions{clean: o.clean, keep: o.keep}, repo: repo, dir: o.dir},
+		oc:   &opencodeSession{a: a, t3: true, opts: opencodeOptions{clean: o.clean, keep: o.keep}, repo: repo, dir: o.dir},
 		opts: o,
 	}
 	if err := s.acquireSandbox(ctx); err != nil {
@@ -706,7 +706,7 @@ func (s *t3Session) finish(ctx context.Context, runErr error) error {
 	}
 
 	if a.json {
-		if err := a.printEvent(res); err != nil && runErr == nil && backErr == nil {
+		if err := a.printEvent(t3ExitOf(res)); err != nil && runErr == nil && backErr == nil {
 			return err
 		}
 	} else {
@@ -727,6 +727,22 @@ func (s *t3Session) finish(ctx context.Context, runErr error) error {
 		return ce
 	}
 	return runErr
+}
+
+// t3Exit is the exit (and pull) event of "farstar t3": the opencode event
+// without the fields that only mean something for an opencode session.
+type t3Exit struct {
+	Event                string `json:"event"`
+	SandboxID            string `json:"sandbox_id"`
+	Branch               string `json:"branch"`
+	Commits              int    `json:"commits"`
+	CommittedUncommitted bool   `json:"committed_uncommitted"`
+	Deleted              bool   `json:"deleted"`
+}
+
+func t3ExitOf(r opencodeExit) t3Exit {
+	return t3Exit{Event: r.Event, SandboxID: r.SandboxID, Branch: r.Branch, Commits: r.Commits,
+		CommittedUncommitted: r.CommittedUncommitted, Deleted: r.Deleted}
 }
 
 func printT3Exit(a *app, res opencodeExit, synced bool, backErr error) {
@@ -780,7 +796,7 @@ type t3PairResult struct {
 // openT3 connects to a sandbox that has a T3 environment and reads its
 // record.
 func openT3(ctx context.Context, a *app, id string, repo *localRepo) (*t3Session, error) {
-	s := &t3Session{oc: &opencodeSession{a: a, repo: repo}}
+	s := &t3Session{oc: &opencodeSession{a: a, t3: true, repo: repo}}
 	sess, err := a.openSession(ctx, id, scopeExec, scopeFiles, scopePorts)
 	if err != nil {
 		return nil, err
@@ -898,7 +914,7 @@ func runT3Pull(ctx context.Context, a *app, c *command, args []string) error {
 		return fmt.Errorf("could not bring the sandbox's work back: %w", err)
 	}
 	if a.json {
-		return a.printJSON(res)
+		return a.printJSON(t3ExitOf(res))
 	}
 	printBranch(a.stdout, res)
 	return nil

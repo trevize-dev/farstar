@@ -16,17 +16,34 @@ import (
 
 // emitter writes exec events as newline-delimited JSON, flushing each one so
 // output reaches the caller as it is produced.
+//
+// Once a write fails the caller cannot get any more output, so the emitter
+// calls fail, which kills the command, and drops every later event.
 type emitter struct {
-	mu  sync.Mutex
-	enc *json.Encoder
-	rc  *http.ResponseController
+	mu   sync.Mutex
+	enc  *json.Encoder
+	rc   *http.ResponseController
+	fail func()
+	err  error
 }
 
-func (e *emitter) emit(ev agentapi.ExecEvent) {
+func (e *emitter) emit(ev agentapi.ExecEvent) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	_ = e.enc.Encode(ev)
-	_ = e.rc.Flush()
+	if e.err != nil {
+		return e.err
+	}
+	err := e.enc.Encode(ev)
+	if err == nil {
+		err = e.rc.Flush()
+	}
+	if err != nil {
+		e.err = err
+		if e.fail != nil {
+			e.fail()
+		}
+	}
+	return err
 }
 
 type eventWriter struct {
@@ -35,16 +52,35 @@ type eventWriter struct {
 }
 
 func (w eventWriter) Write(p []byte) (int, error) {
-	w.e.emit(agentapi.ExecEvent{Type: w.typ, Data: p})
+	if err := w.e.emit(agentapi.ExecEvent{Type: w.typ, Data: p}); err != nil {
+		return 0, err
+	}
 	return len(p), nil
 }
 
-func mergeEnv(extra map[string]string) []string {
-	env := os.Environ()
+// mergeEnv returns the agent's environment with defaults and then extra
+// added. A later entry wins, so extra overrides both.
+func mergeEnv(extra map[string]string, defaults ...string) []string {
+	env := append(os.Environ(), defaults...)
 	for k, v := range extra {
 		env = append(env, k+"="+v)
 	}
 	return env
+}
+
+// maxExecTimeout is the longest timeout an exec request can set. Longer ones,
+// which would overflow a time.Duration, are clamped to it.
+const maxExecTimeout = 100 * 365 * 24 * time.Hour
+
+// execTimeout converts ExecRequest.TimeoutSeconds; zero or less is no limit.
+func execTimeout(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	if int64(seconds) > int64(maxExecTimeout/time.Second) {
+		return maxExecTimeout
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func (h *handler) exec(w http.ResponseWriter, r *http.Request) {
@@ -61,11 +97,14 @@ func (h *handler) exec(w http.ResponseWriter, r *http.Request) {
 	// The request context ends when the caller disconnects, which kills the
 	// command: nobody is left to read its output.
 	ctx := r.Context()
-	if req.TimeoutSeconds > 0 {
+	if d := execTimeout(req.TimeoutSeconds); d > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeoutSeconds)*time.Second)
+		ctx, cancel = context.WithTimeout(ctx, d)
 		defer cancel()
 	}
+	// The command also ends when its output can no longer be delivered.
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
 
 	cmd := exec.CommandContext(ctx, req.Cmd[0], req.Cmd[1:]...)
 	cmd.Dir = req.Cwd
@@ -81,20 +120,25 @@ func (h *handler) exec(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	em := &emitter{enc: json.NewEncoder(w), rc: http.NewResponseController(w)}
+	em := &emitter{enc: json.NewEncoder(w), rc: http.NewResponseController(w), fail: func() { stop(errCallerGone) }}
 	cmd.Stdout = eventWriter{em, agentapi.EventStdout}
 	cmd.Stderr = eventWriter{em, agentapi.EventStderr}
 
 	err := cmd.Run()
 	var exitErr *exec.ExitError
 	switch {
+	case errors.Is(context.Cause(ctx), errCallerGone):
+		// Nobody is left to tell.
 	case err == nil, errors.Is(err, exec.ErrWaitDelay):
-		em.emit(agentapi.ExecEvent{Type: agentapi.EventExit, Code: cmd.ProcessState.ExitCode()})
+		_ = em.emit(agentapi.ExecEvent{Type: agentapi.EventExit, Code: cmd.ProcessState.ExitCode()})
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		em.emit(agentapi.ExecEvent{Type: agentapi.EventError, Message: "command timed out", Reason: agentapi.ReasonTimeout})
+		_ = em.emit(agentapi.ExecEvent{Type: agentapi.EventError, Message: "command timed out", Reason: agentapi.ReasonTimeout})
 	case errors.As(err, &exitErr):
-		em.emit(agentapi.ExecEvent{Type: agentapi.EventExit, Code: exitErr.ExitCode()})
+		_ = em.emit(agentapi.ExecEvent{Type: agentapi.EventExit, Code: exitErr.ExitCode()})
 	default:
-		em.emit(agentapi.ExecEvent{Type: agentapi.EventError, Message: err.Error(), Reason: agentapi.ReasonStartFailed})
+		_ = em.emit(agentapi.ExecEvent{Type: agentapi.EventError, Message: err.Error(), Reason: agentapi.ReasonStartFailed})
 	}
 }
+
+// errCallerGone ends a command whose output could not be written.
+var errCallerGone = errors.New("the caller stopped reading the output")

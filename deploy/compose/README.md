@@ -22,13 +22,24 @@ Run these from `deploy/compose`.
 3. Generate the keys and put them in `.env`:
 
    ```sh
-   docker run --rm farstar:local keygen   # signing key -> FARSTAR_SIGNING_KEY
-   openssl rand -base64 32                # -> FARSTAR_ENCRYPTION_KEY
+   docker run --rm farstar:local keygen   # FARSTAR_SIGNING_KEY and FARSTAR_ENCRYPTION_KEYS
    openssl rand -hex 24                   # -> POSTGRES_PASSWORD
    ```
 
    Only the signing key of the pair is needed here: the verify key is derived
-   from it when all modes run in one process.
+   from it when all modes run in one process. `FARSTAR_ENCRYPTION_KEYS`
+   (`id:base64key`, primary first) is the keyring of
+   [docs/secrets.md](../../docs/secrets.md#the-keyring). An `.env` from an
+   earlier release with only `FARSTAR_ENCRYPTION_KEY` keeps working; set both
+   while you move to the keyring. Add a `FARSTAR_ENCRYPTION_KEYS=` line to
+   `.env` if it has none.
+
+   The password may contain any character: it is passed to Farstar as
+   `PGPASSWORD`, not inside the database URL.
+
+   Optional: `FARSTAR_SECRET_STORE_ALLOW_PRIVATE=true` allows a Vault on your
+   private network. `FARSTAR_MACHINE_PROVIDERS` stays empty: the container has
+   no Docker socket.
 
 4. Set the public URLs in `.env`:
 
@@ -61,6 +72,15 @@ terminates TLS in front, on the same machine:
 To publish the ports directly instead, set `FARSTAR_BIND=0.0.0.0` in `.env`.
 Farstar then serves plain HTTP, so only do this behind something else that
 adds TLS.
+
+## Hardening
+
+Both containers run with a read-only root filesystem (only `/tmp`, and the
+Postgres data volume, are writable), `no-new-privileges`, and all Linux
+capabilities dropped. Postgres keeps the five its entrypoint needs to set up
+the data directory and switch to its own user. The Postgres image is pinned
+by digest; to upgrade it, take the new digest from
+`docker buildx imagetools inspect postgres:17-alpine`.
 
 ## Upgrading and data
 

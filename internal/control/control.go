@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -43,6 +44,11 @@ type Config struct {
 	Keyring *keyring.Keyring
 	// SecretStores is the operator's policy for external secret stores.
 	SecretStores secretstore.Options
+	// AllowPrivateProviderURLs lets tenants point provider connections
+	// (api_url, domain) at loopback and private addresses, and use plain
+	// http for them. Link-local addresses stay refused. Local mode turns it
+	// on (FARSTAR_PROVIDER_ALLOW_PRIVATE).
+	AllowPrivateProviderURLs bool
 	// RelayPublicURL is the relay address agents and clients dial.
 	RelayPublicURL string
 	// EgressPublicURL is the egress proxy address sandboxes use. It may be
@@ -60,6 +66,24 @@ type Config struct {
 	// BootstrapAPIKey, when set, makes sure a tenant named "default" exists
 	// and that this API key authenticates as it.
 	BootstrapAPIKey string
+	// PublicURL is the control plane's public origin (FARSTAR_PUBLIC_URL).
+	// Sign-in builds its OAuth redirect URI from it.
+	PublicURL string
+	// Boat configures sign-in with boat (signin.go). Off without a client
+	// ID.
+	Boat BoatConfig
+	// Limits are the server-wide defaults of the per-tenant limits
+	// (limits.go); a limit it does not name keeps its built-in default.
+	Limits Limits
+	// TrustedProxyHeader names the header a proxy in front of the control
+	// plane puts the client's address in, such as "Fly-Client-IP" or
+	// "X-Forwarded-For" (clientip.go). Empty: the socket address is the
+	// client's. Never set it unless every request comes through that proxy.
+	TrustedProxyHeader string
+	// TrustedProxyHops is, for X-Forwarded-For, how many proxies in front
+	// of the control plane append to the header; the client address is the
+	// one that many entries from the right. Zero means 1.
+	TrustedProxyHops int
 	// Logger defaults to slog.Default.
 	Logger *slog.Logger
 }
@@ -122,6 +146,19 @@ type tuning struct {
 	// grantTTL bounds the egress token and grant CA of a sandbox that has
 	// no expiry of its own.
 	grantTTL time.Duration
+
+	// tokenRefreshMargin: an OAuth access token with less life left than
+	// this is refreshed before use. refreshTimeout bounds one refresh,
+	// including the wait for another replica's refresh of the same
+	// connection.
+	tokenRefreshMargin time.Duration
+	refreshTimeout     time.Duration
+	// signInTTL bounds a sign-in between start and callback; codeTTL the
+	// life of the code handed to the caller.
+	signInTTL time.Duration
+	codeTTL   time.Duration
+	// authRate is how many sign-in requests one IP may make per minute.
+	authRate int
 }
 
 func defaultTuning() tuning {
@@ -162,6 +199,12 @@ func defaultTuning() tuning {
 		tokenRenewUrgent: 2 * time.Hour,
 		tokenRetryEvery:  5 * time.Minute,
 		grantTTL:         10 * 365 * 24 * time.Hour,
+
+		tokenRefreshMargin: 2 * time.Minute,
+		refreshTimeout:     90 * time.Second,
+		signInTTL:          10 * time.Minute,
+		codeTTL:            5 * time.Minute,
+		authRate:           30,
 	}
 }
 
@@ -178,7 +221,13 @@ type Server struct {
 	httpc     *http.Client
 	handler   http.Handler
 
-	drivers     driverCache
+	drivers   driverCache
+	refreshes refreshLocks
+	// boat is nil unless sign-in with boat is configured.
+	boat        *boatClient
+	publicURL   string
+	boatName    string // the driver name of boat connections
+	authLimiter *ipLimiter
 	authorities authorityCache
 	refs        *refCache // external secret store values, in memory only
 	// grantsChanged, when set, is called after a secret value changes, so
@@ -187,15 +236,35 @@ type Server struct {
 	agents        agentCache
 	stats         counters
 
+	// limits are the server-wide defaults (Config.Limits over the built-in
+	// ones); rates is the API rate limiter; gate the tenant gate of the
+	// relay and egress proxy in this process, and of the egress resolver.
+	limits         Limits
+	rates          *rateLimiter
+	rateLimitsMu   sync.Mutex
+	rateLimitsSeen map[string]Limits
+	gate           *TenantGate
+	clientIP       func(r *http.Request) string
+
 	// publicPortRevoked, when set, is called with each revoked public
 	// port label (public_ports.go).
 	publicPortRevoked func(label string)
+
+	// providerLookup replaces DNS for provider address checks in tests.
+	providerLookup func(ctx context.Context, host string) ([]netip.Addr, error)
 
 	// base is cancelled by Close. Work that must outlive the request that
 	// started it (creating a sandbox) runs under it.
 	base   context.Context
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	// life guards closing: once Close has begun, spawn and Run refuse new
+	// work, so nothing is added to wg or runWG while Close waits on them.
+	life    sync.Mutex
+	closing bool
+	wg      sync.WaitGroup
+	// runWG tracks Run, so Close waits for the reconciler loops before it
+	// waits on wg and closes the database pool.
+	runWG sync.WaitGroup
 	// kick wakes the pool reconciler after a claim.
 	kick chan struct{}
 }
@@ -241,6 +310,10 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.BootstrapAPIKey != "" && !strings.HasPrefix(cfg.BootstrapAPIKey, apiKeyPrefix) {
 		return nil, fmt.Errorf("control: BootstrapAPIKey must start with %q", apiKeyPrefix)
 	}
+	boat, publicURL, err := boatSignIn(cfg)
+	if err != nil {
+		return nil, err
+	}
 
 	db, err := pgxpool.New(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -265,6 +338,17 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		base:      base,
 		cancel:    cancel,
 		kick:      make(chan struct{}, 1),
+		boat:      boat,
+		publicURL: publicURL,
+		boatName:  boatProvider,
+	}
+	s.authLimiter = newIPLimiter(func() int { return s.tune.authRate })
+	s.limits = mergeLimits(defaultLimits, cfg.Limits)
+	s.rates = newRateLimiter()
+	s.gate = newTenantGate(db, s.limits, cfg.Logger)
+	if s.clientIP, err = clientIPFunc(cfg.TrustedProxyHeader, cfg.TrustedProxyHops); err != nil {
+		s.Close()
+		return nil, err
 	}
 	s.authorities.entries = map[string]cachedAuthority{}
 	s.refs = newRefCache(cfg.SecretStores)
@@ -308,6 +392,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle(farstarv1connect.NewSessionServiceHandler(sessionAPI{s}, opts))
 	mux.Handle(farstarv1connect.NewEnvironmentServiceHandler(environmentAPI{s}, opts))
 	mux.Handle(farstarv1connect.NewPublicPortServiceHandler(publicPortAPI{s}, opts))
+	s.mountSignIn(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
@@ -323,9 +408,23 @@ func (s *Server) buildHandler() http.Handler {
 // Handler serves the Connect services of farstar.v1 and GET /healthz.
 func (s *Server) Handler() http.Handler { return s.handler }
 
-// Run runs the reconciler loops and blocks until ctx is done. It is safe to
-// call on every replica.
+// Run runs the reconciler loops and blocks until ctx is done or Close is
+// called. It is safe to call on every replica.
 func (s *Server) Run(ctx context.Context) error {
+	s.life.Lock()
+	if s.closing {
+		s.life.Unlock()
+		return context.Canceled
+	}
+	s.runWG.Add(1)
+	s.life.Unlock()
+	defer s.runWG.Done()
+	// Close stops the loops too, so it never closes the database under a
+	// pass that is still running.
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	defer context.AfterFunc(s.base, stop)()
+
 	var wg sync.WaitGroup
 	loop := func(name string, wake <-chan struct{}, fn func(context.Context) error) {
 		wg.Go(func() {
@@ -353,22 +452,56 @@ func (s *Server) Run(ctx context.Context) error {
 	loop("liveness", nil, s.checkLiveness)
 	loop("tokens", nil, s.renewTokens)
 	loop("idle", nil, s.stopIdle)
+	loop("signins", nil, s.reapSignIns)
+	loop("suspensions", nil, s.enforceSuspensions)
+	loop("deletions", nil, s.processDeletions)
+	wg.Go(func() { s.syncRates(ctx) })
+	wg.Go(func() { _ = s.gate.Run(ctx) })
 	wg.Wait()
+	// Counted traffic of this process is not lost on shutdown.
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.gate.flush(fctx); err != nil {
+		s.log.Warn("could not flush traffic counts", "error", err)
+	}
 	return ctx.Err()
 }
 
-// Close stops background work, waits for sandboxes that are being created to
-// be failed and cleaned up, and closes the database pool.
+// Close stops background work, waits for the reconciler loops to return and
+// for sandboxes that are being created to be failed and cleaned up, and closes
+// the database pool. It is safe to call more than once.
 func (s *Server) Close() {
+	s.life.Lock()
+	already := s.closing
+	s.closing = true
+	s.life.Unlock()
 	s.cancel()
+	s.runWG.Wait()
 	s.wg.Wait()
-	s.store.db.Close()
+	if !already {
+		s.store.db.Close()
+	}
 }
 
-// spawn runs fn in the background under the server's lifetime.
-func (s *Server) spawn(fn func(ctx context.Context)) {
-	s.wg.Go(func() { fn(s.base) })
+// spawn runs fn in the background under the server's lifetime. It reports
+// false, and does not run fn, once Close has begun.
+func (s *Server) spawn(fn func(ctx context.Context)) bool {
+	s.life.Lock()
+	defer s.life.Unlock()
+	if s.closing {
+		return false
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		fn(s.base)
+	}()
+	return true
 }
+
+// TenantGate returns the gate a relay or egress proxy in this process asks
+// about tenants and counts traffic with.
+func (s *Server) TenantGate() *TenantGate { return s.gate }
 
 // CreateTenant creates a tenant and returns its API key. The key is shown
 // once: only its hash is stored.

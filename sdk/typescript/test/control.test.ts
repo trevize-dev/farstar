@@ -95,6 +95,9 @@ beforeEach(async () => {
       }
       case "ListSandboxes": {
         const body = rpcBody(req);
+        if (typeof body === "object" && body !== null && "labels" in body && JSON.stringify(body.labels) === '{"loop":"yes"}') {
+          return json(res, 200, { sandboxes: [sandboxJson()], nextPageToken: "same" });
+        }
         const second = typeof body === "object" && body !== null && "pageToken" in body && body.pageToken === "p2";
         return json(
           res,
@@ -160,6 +163,20 @@ beforeEach(async () => {
             { connectionId: "con_2", provider: "docker", sandboxSeconds: "90", sandboxes: 1 },
           ],
         });
+      case "PublishPort":
+        return json(res, 200, {
+          publicPort: {
+            sandboxId: SANDBOX,
+            port: 3000,
+            label: "ppabc",
+            url: "https://route.example.net/ppabc",
+            createdAt: "2026-11-28T10:00:00Z",
+          },
+        });
+      case "ListPublicPorts":
+        return json(res, 200, { publicPorts: [{ sandboxId: SANDBOX, port: 3000, label: "ppabc", url: "https://x.test" }] });
+      case "UnpublishPort":
+        return json(res, 200, {});
       case "PutPool":
         return json(res, 200, { pool: { name: "warm", connectionId: "con_1", image: "node:22", size: 3, ready: 1, maxAge: "1800s" } });
       default:
@@ -235,6 +252,45 @@ describe("control plane", () => {
     const one = await farstar.sandboxes.list({ limit: 1 });
     expect(one.map((s) => s.id)).toEqual([SANDBOX]);
     expect(rpcCalls("ListSandboxes")).toHaveLength(3);
+  });
+
+  it("validates the limit and stops on a repeated page token", async () => {
+    expect(await farstar.sandboxes.list({ limit: 0 })).toEqual([]);
+    expect(rpcCalls("ListSandboxes")).toHaveLength(0);
+    for (const limit of [-1, 1.5, Number.NaN]) {
+      await expect(farstar.sandboxes.list({ limit })).rejects.toMatchObject({ code: "invalid_argument" });
+    }
+    expect(await farstar.sandboxes.list({ labels: { loop: "yes" } })).toHaveLength(2);
+    expect(rpcCalls("ListSandboxes")).toHaveLength(2);
+  });
+
+  it("publishes, lists and unpublishes public ports, keeping the URL as given", async () => {
+    const pub = await farstar.publicPorts.publish(SANDBOX, 3000);
+    expect(pub).toEqual({
+      sandboxId: SANDBOX,
+      port: 3000,
+      label: "ppabc",
+      url: "https://route.example.net/ppabc",
+      createdAt: new Date("2026-11-28T10:00:00Z"),
+    });
+    expect(rpcBody(rpcCalls("PublishPort")[0])).toEqual({ sandboxId: SANDBOX, port: 3000 });
+    const list = await farstar.publicPorts.list({ sandboxId: SANDBOX });
+    expect(list.map((p) => p.url)).toEqual(["https://x.test"]);
+    expect(rpcBody(rpcCalls("ListPublicPorts")[0])).toEqual({ sandboxId: SANDBOX });
+    await farstar.publicPorts.list();
+    expect(rpcBody(rpcCalls("ListPublicPorts")[1])).toEqual({});
+    await farstar.publicPorts.unpublish(SANDBOX, 3000);
+    expect(rpcBody(rpcCalls("UnpublishPort")[0])).toEqual({ sandboxId: SANDBOX, port: 3000 });
+    await expect(farstar.publicPorts.publish(SANDBOX, 0)).rejects.toMatchObject({ code: "invalid_argument" });
+  });
+
+  it("rejects an empty or malformed API URL, an empty token and a bad timeout", () => {
+    for (const baseUrl of ["", "   ", "api.example.com", "ftp://x"]) {
+      expect(() => new Farstar({ apiKey: "k", baseUrl }), baseUrl).toThrow(FarstarError);
+    }
+    expect(() => new Farstar({ apiKey: "k", baseUrl: api.url, timeout: 0 })).toThrow(FarstarError);
+    expect(() => Farstar.connect({ id: SANDBOX, relayUrl: relay.url, token: "" })).toThrow(/token is empty/);
+    expect(() => Farstar.connect({ id: "", relayUrl: relay.url, token: "t" })).toThrow(/ID is empty/);
   });
 
   it("runs lifecycle calls and returns plain objects", async () => {
@@ -437,6 +493,17 @@ describe("sandbox tokens", () => {
     expect(minted).toBe(1);
   });
 
+  it("refreshes once when concurrent requests are all rejected", async () => {
+    const sandbox = await farstar.sandboxes.create();
+    valid.clear();
+    const results = await Promise.all([sandbox.status(), sandbox.status(), sandbox.status(), sandbox.status()]);
+    expect(results.every((r) => r.connected)).toBe(true);
+    expect(minted).toBe(1);
+    // A later rejection of the replaced token does not mint again either.
+    await sandbox.status();
+    expect(minted).toBe(1);
+  });
+
   it("refreshes and retries when the relay rejects the token", async () => {
     const sandbox = await farstar.sandboxes.create();
     valid.clear(); // the relay no longer accepts the token from create
@@ -562,6 +629,21 @@ describe("waitUntilRunning", () => {
     expect(polled.length).toBeGreaterThan(90);
   });
 
+  it("checks once more at the deadline when the interval is longer than what is left", async () => {
+    const sandbox = await farstar.sandboxes.get(SANDBOX);
+    polled.push({ state: "SANDBOX_STATE_PENDING" });
+    const started = performance.now();
+    const info = await sandbox.waitUntilRunning({ timeout: 0.05, interval: 10 });
+    expect(info.state).toBe("running");
+    expect(performance.now() - started).toBeLessThan(2000);
+  });
+
+  it("rejects an interval of zero or less", async () => {
+    const sandbox = await farstar.sandboxes.get(SANDBOX);
+    polled.push({ state: "SANDBOX_STATE_PENDING" });
+    await expect(sandbox.waitUntilRunning({ interval: 0 })).rejects.toMatchObject({ code: "invalid_argument" });
+  });
+
   it("stops when the signal is aborted", async () => {
     const sandbox = await farstar.sandboxes.get(SANDBOX);
     for (let i = 0; i < 100; i++) polled.push({ state: "SANDBOX_STATE_PENDING" });
@@ -617,6 +699,32 @@ describe("preview URLs", () => {
   it("honours an explicit scheme and port in the preview domain", () => {
     const sandbox = Farstar.connect({ id: SANDBOX, relayUrl: relay.url, token: "t", previewDomain: "http://preview.localhost:8080/" });
     expect(sandbox.previewUrl(5173)).toBe(`http://5173-${SANDBOX}.preview.localhost:8080`);
+  });
+
+  it("refuses a preview domain or sandbox ID that would point the link elsewhere", () => {
+    const bad = [
+      "evil.test?x=",
+      "evil.test#",
+      "user@evil.test",
+      "p.test@evil.test",
+      "p.test/evil",
+      "https://evil.test/x",
+      "p.test:99999",
+      "p.test:",
+      "p..test",
+      "-p.test",
+      "p_test.example",
+    ];
+    for (const previewDomain of bad) {
+      const sandbox = Farstar.connect({ id: SANDBOX, relayUrl: relay.url, token: "t", previewDomain });
+      expect(() => sandbox.previewUrl(3000), previewDomain).toThrow(/Invalid preview domain/);
+    }
+    for (const id of ["evil.test#", "abc", "UPPERCASE1", "a@b.example"]) {
+      const sandbox = Farstar.connect({ id, relayUrl: relay.url, token: "t", previewDomain: "p.test" });
+      expect(() => sandbox.previewUrl(3000), id).toThrow(/Invalid sandbox ID/);
+    }
+    const ok = Farstar.connect({ id: SANDBOX, relayUrl: relay.url, token: "t", previewDomain: "HTTPS://P.Test." });
+    expect(ok.previewUrl(3000)).toBe(`https://3000-${SANDBOX}.p.test`);
   });
 
   it("rejects invalid ports", () => {

@@ -263,14 +263,25 @@ type signInWriter struct {
 
 var expiresRe = regexp.MustCompile(`Expires in (\d+) min`)
 
+// signInKeep bounds what signInWriter holds: the tail of the output for
+// error messages, and the unfinished last line. A process that prints
+// without end cannot exhaust memory.
+const signInKeep = 64 << 10
+
 func (w *signInWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.all.Write(p)
+	if over := w.all.Len() - signInKeep; over > 0 {
+		w.all.Next(over)
+	}
 	w.buf.Write(p)
 	for {
 		line, err := w.buf.ReadString('\n')
 		if err != nil {
+			if len(line) > signInKeep {
+				line = line[len(line)-signInKeep:] // an endless line: keep its tail
+			}
 			w.buf.Reset()
 			w.buf.WriteString(line)
 			break

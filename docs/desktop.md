@@ -40,7 +40,18 @@ browser ──HTTPS/WSS──▶ relay ──data tunnel──▶ agent ──lo
    `…/stream` to `…/stream/` to keep it that way.
 4. `POST /v1/desktop/stop` ends the whole process group. The group also ends
    when the agent exits for any reason, including `SIGKILL`: a watchdog in the
-   group holds a pipe to the agent and kills the group when it closes.
+   group holds a pipe to the agent and kills the group when it closes. On
+   Linux, `stop` also kills processes of the desktop that left the group
+   with `setsid`, such as daemons a window manager starts; it finds them by a
+   marker in their environment. The watchdog does the same when the agent
+   exits.
+5. When Xvfb crashes and is started again on the same display, the lock file
+   and socket it left in `/tmp` are removed first.
+
+voxl's port is free when the agent picks it, but another process could take
+it before voxl does. On Linux the agent only sends traffic, and voxl's
+password, to the port once the socket that answers belongs to a process of
+the desktop.
 
 Programs you want on the desktop are started with `DISPLAY` set to the
 `display` that `start` and `status` return, for example through `/v1/exec`.
@@ -65,7 +76,9 @@ All paths are below `{relay}/v1/sandboxes/{id}/agent`.
 Those are the defaults. Width is 320–3840, height 240–2160, fps 1–60.
 `start` is idempotent: when a desktop is already running, fields left out
 accept it as it is and the call returns its status. Asking for a different
-size, frame rate or `read_only` than what runs is `409`; stop it first.
+size, frame rate or `read_only` than what runs is `409`; stop it first. On an
+existing display (`FARSTAR_DESKTOP_DISPLAY`) the size is not Farstar's to
+set, so it is ignored and never a conflict.
 `read_only` starts voxl with `--read-only`, which makes the desktop watch-only
 for everyone, `desktop` scope included.
 
@@ -93,11 +106,12 @@ WebSocket. Give it a link with a sandbox token instead:
 
 The relay checks the token, stores it in a cookie and redirects to the same
 URL without it, so the token does not stay in the address bar, the history or
-`Referer` headers. The cookie is `HttpOnly`, `SameSite=Lax`, `Secure` on
-HTTPS, expires with the token, and is scoped to
-`/v1/sandboxes/{id}/agent/v1/desktop/`: the browser sends it for this
-sandbox's desktop and nothing else, and the relay accepts it on the stream
-only.
+`Referer` headers. The cookie is `HttpOnly`, `SameSite=Lax` and expires with
+the token. On HTTPS it is `__Host-farstar_desktop_{id}`: `Secure`, for the
+relay's host only and path `/`, so no other host, such as a sandbox preview,
+can set or replace it. On plain HTTP it is `farstar_desktop`, scoped to
+`/v1/sandboxes/{id}/agent/v1/desktop/stream/`. Either way the relay accepts
+it on this sandbox's stream only.
 
 What the link allows is what its token allows:
 
@@ -105,7 +119,8 @@ What the link allows is what its token allows:
 - a token with only **`desktop:view`** opens a watch-only desktop.
 
 Sign a token for each link, with only the scope it needs and a short expiry.
-Whoever has the link has that access until the token expires.
+`CreateSandboxToken` mints both scopes, for example `scopes: ["desktop:view"]`
+with `ttl: 15m`. Whoever has the link has that access until the token expires.
 
 The cookie is first-party. Embedding the stream in an `<iframe>` works on a
 page of the same site as the relay; on another site browsers withhold the
@@ -162,8 +177,9 @@ encoder. A viewer still sees everything on the screen, including what a
 driver types.
 
 **Cross-site requests.** The cookie is `SameSite=Lax`, and for requests
-authenticated by it the relay also requires the `Origin` header, when present,
-to be the relay's own host. A page on a sibling host, such as another
+authenticated by it the relay also checks the `Origin` header: when present
+it must be the relay's own scheme and host, and a WebSocket or a method other
+than `GET`/`HEAD` must have it. A page on a sibling host, such as another
 sandbox's preview, therefore cannot open the stream's WebSocket with a
 visitor's cookie.
 

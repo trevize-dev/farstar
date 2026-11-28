@@ -1,0 +1,37 @@
+{
+  "name": "opencode-farstar",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs",
+    "./rpc": "./src/rpc.ts"
+  },
+  "files": [
+    "src",
+    "dist"
+  ],
+  "dependencies": {
+    "@opencode/client": "2.4.1",
+    "@opencode/plugin": "2.4.1",
+    "farstar": "file:../../sdk/typescript"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/node": "^22",
+    "solid-js": "^2.0.4",
+    "typescript": "5.9.3",
+    "vite": "7",
+    "vite-plugin-solid": "^2.11.17",
+    "vitest": "^3"
+  },
+  "scripts": {
+    "build:gui": "vite build",
+    "typecheck": "tsc -p .",
+    "test": "vitest run"
+  },
+  "description": "Run opencode tasks in Farstar cloud sandboxes, from inside opencode.",
+  "license": "Apache-2.0"
+}

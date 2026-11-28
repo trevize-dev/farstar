@@ -5,10 +5,24 @@
 # be done before the first run: in CI a missing state store fails the run
 # instead of being created (https://alchemy.run/state-store#first-run-bootstrap).
 #
-#   pull request            plan against `prod`, nothing is changed
+#   pull request            plan against `prod`, nothing is changed; waits
+#                           for a reviewer to approve the `production-plan`
+#                           environment, because a plan runs the pull
+#                           request's code with production credentials
 #   pull request + label    `preview`: deploy the stage `pr-<number>`,
-#                           destroyed when the pull request closes
+#                           destroyed when the pull request closes or the
+#                           label is removed
 #   push to main            deploy `prod`
+#
+# Secrets are environment secrets, not repository secrets, and are only
+# given to the steps that call Alchemy: `bun install` and the type-check
+# never see them. Configure the environments in the repository settings:
+#
+#   production        deployment branches: `main` only
+#   production-plan   the same secrets as `production`; required reviewers
+#   preview           a separate set of FARSTAR_* keys; required reviewers
+#
+# Actions are pinned to commit SHAs; the comment names the release.
 #
 # Based on https://alchemy.run/environments/ci
 
@@ -28,34 +42,48 @@ on:
       - ".dockerignore"
       - ".github/workflows/deploy.yml"
   pull_request:
-    types: [opened, reopened, synchronize, labeled, closed]
+    types: [opened, reopened, synchronize, labeled, unlabeled, closed]
+    # The same paths as a push: a pull request that changes nothing the
+    # stack builds needs no plan, and does not hold up a prod deploy.
+    paths:
+      - "infra/**"
+      - "cmd/**"
+      - "internal/**"
+      - "gen/**"
+      - "go.mod"
+      - "go.sum"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/deploy.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# The names of the secrets every job passes to Alchemy. GitHub sets CI=true,
-# which makes Alchemy read credentials from the environment instead of a
-# profile (https://alchemy.run/environments/profiles).
+# Not a secret. Stamped into the binaries (`farstar version`); a new value
+# is a new image, so every deploy of a new commit restarts the Machines.
 env:
-  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-  CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-  FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
-  NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
-  FARSTAR_SIGNING_KEY: ${{ secrets.FARSTAR_SIGNING_KEY }}
-  FARSTAR_VERIFY_KEY: ${{ secrets.FARSTAR_VERIFY_KEY }}
-  FARSTAR_ENCRYPTION_KEY: ${{ secrets.FARSTAR_ENCRYPTION_KEY }}
+  FARSTAR_VERSION: ${{ github.sha }}
+
+# GitHub sets CI=true, which makes Alchemy read credentials from the
+# environment instead of a profile (https://alchemy.run/environments/profiles).
+# Every step that calls Alchemy sets the same `env:` block, and no other
+# step does.
 
 jobs:
   plan:
     name: Plan (prod)
-    # Pull requests from forks get no secrets, so there is nothing to plan with.
+    # Pull requests from forks get no secrets, so there is nothing to plan
+    # with. Labels do not change the code, so they do not ask for a new plan.
     if: >-
       github.event_name == 'pull_request' &&
-      github.event.action != 'closed' &&
+      contains(fromJSON('["opened", "reopened", "synchronize"]'), github.event.action) &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    environment: production
+    # Not `production`: that environment only serves `main`. This one holds
+    # the same secrets behind a required reviewer, who approves the run
+    # after reading the pull request's changes to infra/ and the Dockerfile.
+    environment: production-plan
     # Planning reads the same state a deploy writes, so the two take turns.
     concurrency:
       group: farstar-prod
@@ -64,21 +92,39 @@ jobs:
       run:
         working-directory: infra
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       # A plan builds the image to compare it with the deployed one
       # (https://alchemy.run/docker/build-images#when-a-deploy-rebuilds).
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       # Exposes the Actions cache to `docker buildx` (type=gha).
-      - uses: crazy-max/ghaction-github-runtime@v3
+      - uses: crazy-max/ghaction-github-runtime@3cb05d89e1f492524af3d41a1c98c83bc3025124 # v3.1.0
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Type-check
         run: bun run typecheck
       - name: Check credentials
         run: bun alchemy provider check-env
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          FARSTAR_SIGNING_KEY: ${{ secrets.FARSTAR_SIGNING_KEY }}
+          FARSTAR_VERIFY_KEY: ${{ secrets.FARSTAR_VERIFY_KEY }}
+          FARSTAR_ENCRYPTION_KEYS: ${{ secrets.FARSTAR_ENCRYPTION_KEYS }}
+          FARSTAR_ENCRYPTION_KEY: ${{ secrets.FARSTAR_ENCRYPTION_KEY }}
       - name: Plan
         run: bun alchemy plan --stage prod
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          FARSTAR_SIGNING_KEY: ${{ secrets.FARSTAR_SIGNING_KEY }}
+          FARSTAR_VERIFY_KEY: ${{ secrets.FARSTAR_VERIFY_KEY }}
+          FARSTAR_ENCRYPTION_KEYS: ${{ secrets.FARSTAR_ENCRYPTION_KEYS }}
+          FARSTAR_ENCRYPTION_KEY: ${{ secrets.FARSTAR_ENCRYPTION_KEY }}
 
   deploy:
     name: Deploy (prod)
@@ -95,22 +141,41 @@ jobs:
       run:
         working-directory: infra
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-      - uses: docker/setup-buildx-action@v3
-      - uses: crazy-max/ghaction-github-runtime@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: crazy-max/ghaction-github-runtime@3cb05d89e1f492524af3d41a1c98c83bc3025124 # v3.1.0
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Check credentials
         run: bun alchemy provider check-env
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          FARSTAR_SIGNING_KEY: ${{ secrets.FARSTAR_SIGNING_KEY }}
+          FARSTAR_VERIFY_KEY: ${{ secrets.FARSTAR_VERIFY_KEY }}
+          FARSTAR_ENCRYPTION_KEYS: ${{ secrets.FARSTAR_ENCRYPTION_KEYS }}
+          FARSTAR_ENCRYPTION_KEY: ${{ secrets.FARSTAR_ENCRYPTION_KEY }}
       - name: Deploy
         run: bun alchemy deploy --stage prod --yes
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          FARSTAR_SIGNING_KEY: ${{ secrets.FARSTAR_SIGNING_KEY }}
+          FARSTAR_VERIFY_KEY: ${{ secrets.FARSTAR_VERIFY_KEY }}
+          FARSTAR_ENCRYPTION_KEYS: ${{ secrets.FARSTAR_ENCRYPTION_KEYS }}
+          FARSTAR_ENCRYPTION_KEY: ${{ secrets.FARSTAR_ENCRYPTION_KEY }}
 
   preview:
     name: Deploy preview
     if: >-
       github.event_name == 'pull_request' &&
       github.event.action != 'closed' &&
+      !(github.event.action == 'unlabeled' && github.event.label.name == 'preview') &&
       contains(github.event.pull_request.labels.*.name, 'preview') &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
@@ -122,22 +187,36 @@ jobs:
       run:
         working-directory: infra
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-      - uses: docker/setup-buildx-action@v3
-      - uses: crazy-max/ghaction-github-runtime@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: crazy-max/ghaction-github-runtime@3cb05d89e1f492524af3d41a1c98c83bc3025124 # v3.1.0
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Deploy
         run: bun alchemy deploy --stage pr-${{ github.event.number }} --yes
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          FARSTAR_SIGNING_KEY: ${{ secrets.FARSTAR_SIGNING_KEY }}
+          FARSTAR_VERIFY_KEY: ${{ secrets.FARSTAR_VERIFY_KEY }}
+          FARSTAR_ENCRYPTION_KEYS: ${{ secrets.FARSTAR_ENCRYPTION_KEYS }}
+          FARSTAR_ENCRYPTION_KEY: ${{ secrets.FARSTAR_ENCRYPTION_KEY }}
 
+  # Runs when a preview pull request closes, and when the label is taken
+  # off, so removing the label does not leave the stage running.
   preview-cleanup:
     name: Destroy preview
     if: >-
       github.event_name == 'pull_request' &&
-      github.event.action == 'closed' &&
-      contains(github.event.pull_request.labels.*.name, 'preview') &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (
+        (github.event.action == 'closed' &&
+          contains(github.event.pull_request.labels.*.name, 'preview')) ||
+        (github.event.action == 'unlabeled' && github.event.label.name == 'preview')
+      )
     runs-on: ubuntu-latest
     environment: preview
     concurrency:
@@ -149,9 +228,9 @@ jobs:
     env:
       STAGE: pr-${{ github.event.number }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Refuse to destroy anything but a preview stage
@@ -162,3 +241,12 @@ jobs:
           esac
       - name: Destroy
         run: bun alchemy destroy --stage "$STAGE" --yes
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          FARSTAR_SIGNING_KEY: ${{ secrets.FARSTAR_SIGNING_KEY }}
+          FARSTAR_VERIFY_KEY: ${{ secrets.FARSTAR_VERIFY_KEY }}
+          FARSTAR_ENCRYPTION_KEYS: ${{ secrets.FARSTAR_ENCRYPTION_KEYS }}
+          FARSTAR_ENCRYPTION_KEY: ${{ secrets.FARSTAR_ENCRYPTION_KEY }}

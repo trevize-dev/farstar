@@ -74,6 +74,15 @@ function timedOut(event: { message: string; reason: string }): boolean {
   return event.message === "command timed out";
 }
 
+/** Decodes an event's base64 payload; a bad payload is the agent's fault, not the network's. */
+function decodeData(data: string): Uint8Array {
+  try {
+    return base64Decode(data);
+  } catch (err) {
+    throw new FarstarError("command_failed", "The exec stream carried output that is not valid base64.", { cause: err });
+  }
+}
+
 /** Splits a byte stream into lines, however the chunks fall. */
 export async function* readLines(body: ReadableStream<Uint8Array>): AsyncGenerator<string, void, void> {
   const reader = body.getReader();
@@ -94,6 +103,10 @@ export async function* readLines(body: ReadableStream<Uint8Array>): AsyncGenerat
     }
     if (buffered.trim() !== "") yield buffered;
   } finally {
+    // When the consumer stops early, cancel the body so the connection is
+    // released instead of left half-read. Cancelling a finished stream is a
+    // no-op.
+    await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
@@ -121,9 +134,10 @@ function requestBody(command: string | readonly string[], options: ExecOptions):
   if (options.env !== undefined) body.env = options.env;
   if (options.stdin !== undefined) body.stdin = base64Encode(toBytes(options.stdin));
   if (options.timeout !== undefined) {
-    // The agent takes whole seconds; zero would mean no limit.
-    const seconds = Math.ceil(durationSeconds(options.timeout));
-    if (seconds > 0) body.timeout_seconds = seconds;
+    // The agent takes whole seconds, and zero would mean no limit, so a
+    // timeout under a second (including 0) becomes one second, as in the
+    // Python SDK.
+    body.timeout_seconds = Math.max(1, Math.ceil(durationSeconds(options.timeout)));
   }
   return body;
 }
@@ -163,11 +177,17 @@ export async function* execStream(
       switch (event.type) {
         case "stdout":
         case "stderr": {
-          const data = base64Decode(event.data);
+          const data = decodeData(event.data);
           yield { type: event.type, data, text: decoders[event.type].decode(data, { stream: true }) };
           break;
         }
         case "exit":
+          // Flush what the decoders still hold: a codepoint cut off by the
+          // end of the output comes out as U+FFFD instead of vanishing.
+          for (const type of ["stdout", "stderr"] as const) {
+            const rest = decoders[type].decode();
+            if (rest !== "") yield { type, data: new Uint8Array(0), text: rest };
+          }
           yield { type: "exit", exitCode: event.code };
           return;
         case "error":

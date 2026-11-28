@@ -48,6 +48,23 @@ type Sandbox struct {
 // grant: it never had one, or it was revoked or has expired.
 var ErrNoGrant = errors.New("egress: no grant for this sandbox")
 
+// Refusal is returned by a GrantResolver to refuse a sandbox for a reason
+// the sandbox's programs should see, such as a suspended account or a
+// traffic allowance that is used up. The proxy answers with Status (on a
+// CONNECT) or refuses the request inside a tunnel, and puts Code in the
+// audit record and the error header.
+type Refusal struct {
+	// Code is a short machine-readable reason, such as "account_suspended"
+	// or "traffic_limit".
+	Code string
+	// Status is the HTTP status of a refused CONNECT: 403 or 429.
+	Status int
+	// Reason is shown to the sandbox. It must not hold a secret.
+	Reason string
+}
+
+func (r *Refusal) Error() string { return "egress: refused: " + r.Reason }
+
 // GrantResolver turns an authenticated sandbox into its egress grant.
 //
 // The proxy calls Resolve once for every proxy request (CONNECT or plain

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"regexp"
@@ -55,7 +56,15 @@ const (
 	cleanupTimeout = 30 * time.Second
 	// stopGrace is how long docker stop waits before killing the container.
 	stopGrace = 5 * time.Second
+	// orphanAge is how old a container left in "created" must be before
+	// adopt treats it as abandoned rather than another Create's work.
+	orphanAge = createTimeout
 )
+
+// defaultPidsLimit caps the processes of one container unless the
+// "pids_limit" credential says otherwise, so a fork bomb in a sandbox cannot
+// exhaust the host's process table.
+const defaultPidsLimit = 4096
 
 // keepAlive is one way to keep a container running regardless of the image's
 // own ENTRYPOINT and CMD.
@@ -87,6 +96,7 @@ type Driver struct {
 	bin        string
 	env        []string // environment of the docker CLI
 	network    string
+	pidsLimit  int // 0 means no limit
 	keepAlives []keepAlive
 }
 
@@ -96,18 +106,29 @@ var (
 	_ provider.Snapshotter = (*Driver)(nil)
 )
 
-// New builds a driver from the "host" and "network" credentials, both
-// optional. It does not contact the daemon; an unreachable daemon or a missing
-// docker binary surfaces as provider.KindUnavailable on the first call.
+// New builds a driver from the "host", "network" and "pids_limit"
+// credentials, all optional. pids_limit is the most processes one container
+// may run (default 4096; 0 means no limit). It does not contact the daemon;
+// an unreachable daemon or a missing docker binary surfaces as
+// provider.KindUnavailable on the first call.
 func New(creds provider.Credentials) (*Driver, error) {
 	network := strings.TrimSpace(creds["network"])
 	if strings.HasPrefix(network, "-") {
 		return nil, provider.Errorf(Name, "new", provider.KindInvalid, "invalid network %q", network)
 	}
+	pids := defaultPidsLimit
+	if v := strings.TrimSpace(creds["pids_limit"]); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return nil, provider.Errorf(Name, "new", provider.KindInvalid, "invalid pids_limit %q: want a whole number, 0 for no limit", v)
+		}
+		pids = n
+	}
 	d := &Driver{
 		bin:        "docker",
 		env:        os.Environ(),
 		network:    network,
+		pidsLimit:  pids,
 		keepAlives: defaultKeepAlives,
 	}
 	if host := strings.TrimSpace(creds["host"]); host != "" {
@@ -141,8 +162,8 @@ func (d *Driver) Create(ctx context.Context, spec provider.Spec) (provider.Sandb
 	if spec.GPU != "" {
 		return provider.Sandbox{}, provider.Errorf(Name, op, provider.KindUnsupported, "GPU %q requested: the docker driver has no GPU support", spec.GPU)
 	}
-	if spec.CPU < 0 || spec.MemoryMB < 0 {
-		return provider.Sandbox{}, provider.Errorf(Name, op, provider.KindInvalid, "negative CPU or memory limit")
+	if spec.CPU < 0 || math.IsNaN(spec.CPU) || math.IsInf(spec.CPU, 0) || spec.MemoryMB < 0 {
+		return provider.Sandbox{}, provider.Errorf(Name, op, provider.KindInvalid, "invalid CPU or memory limit")
 	}
 	if err := validatePairs(op, "env", spec.Env); err != nil {
 		return provider.Sandbox{}, err
@@ -216,7 +237,13 @@ func (d *Driver) createWith(ctx context.Context, op string, spec provider.Spec, 
 		args = append(args, "--cpus", strconv.FormatFloat(spec.CPU, 'f', -1, 64))
 	}
 	if spec.MemoryMB > 0 {
-		args = append(args, "--memory", strconv.Itoa(spec.MemoryMB)+"m")
+		// The same value for memory-swap means no swap on top of the limit,
+		// so the limit is what the sandbox really gets.
+		mem := strconv.Itoa(spec.MemoryMB) + "m"
+		args = append(args, "--memory", mem, "--memory-swap", mem)
+	}
+	if d.pidsLimit > 0 {
+		args = append(args, "--pids-limit", strconv.Itoa(d.pidsLimit))
 	}
 	for _, kv := range sortedPairs(spec.Env) {
 		args = append(args, "--env", kv)
@@ -247,7 +274,11 @@ func (d *Driver) createWith(ctx context.Context, op string, spec provider.Spec, 
 			wait, stop := context.WithTimeout(ctx, conflictWait)
 			defer stop()
 			for {
-				sb, found, err := d.adopt(ctx, op, spec.IdempotencyKey)
+				sb, found, err := d.adopt(wait, op, spec.IdempotencyKey)
+				if err != nil && wait.Err() != nil && ctx.Err() == nil {
+					return provider.Sandbox{}, false, provider.Errorf(Name, op, provider.KindUnavailable,
+						"another create holds idempotency key %q and its container is not ready yet", spec.IdempotencyKey)
+				}
 				if err != nil {
 					return provider.Sandbox{}, false, err
 				}
@@ -321,18 +352,26 @@ func (d *Driver) adopt(ctx context.Context, op, key string) (provider.Sandbox, b
 	case "created":
 		// An earlier Create died between create and start, or a concurrent
 		// one is in that window. Starting twice is harmless.
-		res, err := d.docker(ctx, nil, "start", id)
+		res, err := d.docker(ctx, nil, "start", info.ID)
 		if err != nil {
 			return provider.Sandbox{}, false, runErr(op, err)
 		}
 		if res.exit != 0 {
-			// Remove it so the next retry starts from scratch.
-			d.forceRemove(ctx, id)
-			return provider.Sandbox{}, false, cliErr(op, res)
+			// A container this old was abandoned by a Create that died:
+			// remove it so the next retry starts from scratch. A younger
+			// one may still belong to a Create in progress, which removes it
+			// itself if it fails, so leave it alone: report it as not there
+			// yet, and the caller's own create collides on the name and
+			// waits for it.
+			if created, perr := time.Parse(time.RFC3339Nano, info.Created); perr == nil && time.Since(created) > orphanAge {
+				d.forceRemove(ctx, info.ID)
+				return provider.Sandbox{}, false, cliErr(op, res)
+			}
+			return provider.Sandbox{}, false, nil
 		}
 		fallthrough
 	case "running", "restarting":
-		sb, _, err := d.waitReady(ctx, op, id)
+		sb, _, err := d.waitReady(ctx, op, info.ID)
 		if err != nil {
 			return provider.Sandbox{}, false, err
 		}
@@ -508,6 +547,9 @@ func (d *Driver) WriteFile(ctx context.Context, id, p string, data io.Reader, mo
 		return perr
 	}
 	id = info.ID
+	if data == nil {
+		data = strings.NewReader("") // no data is an empty file
+	}
 	clean := path.Clean(p)
 	if !path.IsAbs(p) || clean == "/" || strings.HasSuffix(p, "/") || strings.ContainsRune(p, 0) {
 		return provider.Errorf(Name, op, provider.KindInvalid, "path %q is not an absolute file path", p)
@@ -625,7 +667,8 @@ func (d *Driver) Start(ctx context.Context, id string) error {
 // Snapshot commits the container's disk to a local image and returns its
 // reference, "farstar-snapshot/<name>:<random>". The container is paused
 // while the commit runs. Memory and running processes are not captured; the
-// container's labels and environment are.
+// container's labels and environment are, except the variables Farstar
+// injected for this one sandbox (see strippedEnv), which are emptied.
 func (d *Driver) Snapshot(ctx context.Context, id, name string) (string, error) {
 	const op = "snapshot"
 	ctx, cancel := withDefaultTimeout(ctx, snapshotTimeout)
@@ -639,7 +682,12 @@ func (d *Driver) Snapshot(ctx context.Context, id, name string) (string, error) 
 		return "", provider.Errorf(Name, op, provider.KindUnavailable, "generate snapshot tag: %w", err)
 	}
 	ref := SnapshotRepoPrefix + snapshotName(name) + ":" + hex.EncodeToString(suffix)
-	res, err := d.docker(ctx, nil, "commit", info.ID, ref)
+	args := []string{"commit"}
+	for _, k := range strippedEnv(info.Config.Env) {
+		args = append(args, "--change", "ENV "+k+"=")
+	}
+	args = append(args, info.ID, ref)
+	res, err := d.docker(ctx, nil, args...)
 	if err != nil {
 		return "", runErr(op, err)
 	}
@@ -673,6 +721,44 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, ref string) error {
 	return nil
 }
 
+// sandboxEnv are variables the control plane sets for one sandbox only: the
+// egress proxy (whose URL carries the sandbox's egress token) and the agent's
+// connection. A snapshot must not carry their values into a new sandbox.
+var sandboxEnv = map[string]bool{
+	"HTTPS_PROXY": true, "https_proxy": true, "HTTP_PROXY": true, "http_proxy": true,
+	"ALL_PROXY": true, "all_proxy": true, "NO_PROXY": true, "no_proxy": true,
+	"NODE_USE_ENV_PROXY": true,
+}
+
+var envKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// placeholderPrefix starts every secret placeholder the control plane hands
+// a sandbox in place of a secret's value.
+const placeholderPrefix = "fst_ph_"
+
+// strippedEnv returns, sorted, the keys of env (KEY=VALUE pairs from docker
+// inspect) that Snapshot empties: the proxy variables, FARSTAR_* variables
+// and any variable holding a secret placeholder. Docker cannot remove a
+// variable from an image, so they are set to the empty string, which every
+// common client treats like an unset proxy. The CA bundle variables are kept:
+// they name files that are part of the snapshot.
+func strippedEnv(env []string) []string {
+	var out []string
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		if v == "" || !envKeyPattern.MatchString(k) {
+			// A key that is not a plain name cannot be written safely into
+			// a Dockerfile ENV instruction; Farstar never sets one.
+			continue
+		}
+		if sandboxEnv[k] || strings.HasPrefix(k, "FARSTAR_") || strings.HasPrefix(v, placeholderPrefix) {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // containerInfo is the part of docker inspect the driver reads.
 type containerInfo struct {
 	ID      string `json:"Id"`
@@ -685,6 +771,7 @@ type containerInfo struct {
 	} `json:"State"`
 	Config struct {
 		Labels map[string]string `json:"Labels"`
+		Env    []string          `json:"Env"`
 	} `json:"Config"`
 }
 

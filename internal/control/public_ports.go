@@ -84,13 +84,16 @@ func (st *store) deletePublicPort(ctx context.Context, tenant, sandboxID string,
 }
 
 // resolvePublicPort is the relay's lookup. A deleted sandbox has no public
-// ports; a stopped one keeps them (the relay then answers that it is not
-// running).
+// ports, and neither has a suspended tenant or one being deleted; a stopped
+// sandbox keeps them (the relay then answers that it is not running).
 func (st *store) resolvePublicPort(ctx context.Context, label string) (relay.PublicPort, error) {
 	var p relay.PublicPort
 	err := st.db.QueryRow(ctx, `
-		SELECT p.sandbox_id, p.port FROM public_ports p JOIN sandboxes s ON s.id = p.sandbox_id
-		WHERE p.label = $1 AND s.state <> 'deleted'`, label).Scan(&p.Sandbox, &p.Port)
+		SELECT p.sandbox_id, p.port, p.tenant_id FROM public_ports p
+		JOIN sandboxes s ON s.id = p.sandbox_id
+		JOIN tenants t ON t.id = p.tenant_id
+		WHERE p.label = $1 AND s.state <> 'deleted' AND t.suspended_at IS NULL AND t.deletion_requested_at IS NULL`,
+		label).Scan(&p.Sandbox, &p.Port, &p.Tenant)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, relay.ErrNoPublicPort
 	}
@@ -160,6 +163,11 @@ func (a publicPortAPI) PublishPort(ctx context.Context, req *connect.Request[far
 	}
 	if s.cfg.PreviewDomain == "" {
 		return nil, failedPrecondition("public ports need a preview domain (FARSTAR_PREVIEW_DOMAIN), and this server has none")
+	}
+	// Publishing a port that is already public returns its label and adds
+	// nothing, so it does not count.
+	if err := s.checkLimit(ctx, s.store.db, tenant, LimitPublicPorts, id, int(port)); err != nil {
+		return nil, err
 	}
 	row, err := s.store.insertPublicPort(ctx, tenant, id, int(port))
 	if errors.Is(err, errNotFound) {

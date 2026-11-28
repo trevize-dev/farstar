@@ -140,6 +140,14 @@ func runVoxl(state string, args []string) {
 		fmt.Fprintln(os.Stderr, "fake voxl: video init failed: cannot open display, password is "+os.Getenv("VOXL_PASSWORD"))
 		os.Exit(1)
 	}
+	if exists(filepath.Join(state, "voxl-escape")) {
+		// A descendant that leaves the process group, as daemons do.
+		child := exec.Command("sleep", "600")
+		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := child.Start(); err == nil {
+			_ = os.WriteFile(filepath.Join(state, "voxl-escape.pid"), []byte(strconv.Itoa(child.Process.Pid)), 0o600)
+		}
+	}
 	if exists(filepath.Join(state, "voxl-child")) {
 		// A descendant that would outlive voxl unless its group is killed.
 		child := exec.Command("sleep", "600")
@@ -268,8 +276,9 @@ func (f *Fakes) Setenv(t testing.TB) {
 }
 
 // Set switches a stand-in's behaviour on or off. The switches are
-// "voxl-fail" and "xvfb-fail" (exit at once with an error) and "voxl-child"
-// (voxl leaves a child process behind).
+// "voxl-fail" and "xvfb-fail" (exit at once with an error), "voxl-child"
+// (voxl leaves a child process behind) and "voxl-escape" (voxl leaves a child
+// behind in a session of its own).
 func (f *Fakes) Set(t testing.TB, name string, on bool) {
 	t.Helper()
 	path := filepath.Join(f.dir, name)
@@ -285,7 +294,18 @@ func (f *Fakes) Set(t testing.TB, name string, on bool) {
 // ChildPID returns the process the "voxl-child" switch left behind.
 func (f *Fakes) ChildPID(t testing.TB) int {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(f.dir, "voxl-child.pid"))
+	return f.pidFile(t, "voxl-child.pid")
+}
+
+// EscapedPID returns the process the "voxl-escape" switch left behind.
+func (f *Fakes) EscapedPID(t testing.TB) int {
+	t.Helper()
+	return f.pidFile(t, "voxl-escape.pid")
+}
+
+func (f *Fakes) pidFile(t testing.TB, name string) int {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(f.dir, name))
 	if err != nil {
 		t.Fatal(err)
 	}

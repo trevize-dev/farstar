@@ -7,7 +7,10 @@ name: farstar
 
 services:
   postgres:
-    image: postgres:17-alpine
+    # Pinned by digest, so `docker compose pull` never swaps the database
+    # image under you. To upgrade, take the digest from
+    # `docker buildx imagetools inspect postgres:17-alpine`.
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
     restart: unless-stopped
     environment:
       POSTGRES_USER: farstar
@@ -15,6 +18,17 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     volumes:
       - postgres-data:/var/lib/postgresql/data
+    # Only the data volume and these tmpfs mounts are writable.
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run/postgresql
+    # The entrypoint starts as root to fix the data directory's owner, then
+    # drops to the postgres user: it needs these capabilities and no others.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U farstar -d farstar"]
       interval: 5s
@@ -31,22 +45,42 @@ services:
         condition: service_healthy
     environment:
       FARSTAR_MODES: control,relay,egress
-      FARSTAR_DATABASE_URL: postgres://farstar:${POSTGRES_PASSWORD}@postgres:5432/farstar?sslmode=disable
+      # The password is not in the URL, where characters such as @, / or #
+      # would break it: the Postgres driver reads it from PGPASSWORD.
+      FARSTAR_DATABASE_URL: postgres://farstar@postgres:5432/farstar?sslmode=disable
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       # FARSTAR_VERIFY_KEY is not set: it is derived from the signing key when
       # all modes run in one process.
       FARSTAR_SIGNING_KEY: ${FARSTAR_SIGNING_KEY:?set FARSTAR_SIGNING_KEY in .env}
-      FARSTAR_ENCRYPTION_KEY: ${FARSTAR_ENCRYPTION_KEY:?set FARSTAR_ENCRYPTION_KEY in .env}
+      # Set FARSTAR_ENCRYPTION_KEYS (id:base64key,..., primary first), or the
+      # single FARSTAR_ENCRYPTION_KEY of earlier releases, or both while you
+      # move from one to the other. See docs/secrets.md.
+      FARSTAR_ENCRYPTION_KEYS: ${FARSTAR_ENCRYPTION_KEYS:-}
+      FARSTAR_ENCRYPTION_KEY: ${FARSTAR_ENCRYPTION_KEY:-}
       FARSTAR_RELAY_PUBLIC_URL: ${FARSTAR_RELAY_PUBLIC_URL:?set FARSTAR_RELAY_PUBLIC_URL in .env}
       FARSTAR_EGRESS_PUBLIC_URL: ${FARSTAR_EGRESS_PUBLIC_URL:-}
       FARSTAR_PREVIEW_DOMAIN: ${FARSTAR_PREVIEW_DOMAIN:-}
-      FARSTAR_CLICKHOUSE_URL: ${FARSTAR_CLICKHOUSE_URL:-}
       FARSTAR_LOG_LEVEL: ${FARSTAR_LOG_LEVEL:-info}
+      # Optional. "docker" or "host" would run sandboxes on this machine, and
+      # the container has no Docker socket, so leave it empty here.
+      FARSTAR_MACHINE_PROVIDERS: ${FARSTAR_MACHINE_PROVIDERS:-}
+      # Optional. true allows Vault on loopback and private networks.
+      FARSTAR_SECRET_STORE_ALLOW_PRIVATE: ${FARSTAR_SECRET_STORE_ALLOW_PRIVATE:-false}
     ports:
       # Bound to localhost by default: put a TLS-terminating reverse proxy in
-      # front. Set FARSTAR_BIND=0.0.0.0 to publish the ports directly.
+      # front. Set FARSTAR_BIND=0.0.0.0 to publish the plain-HTTP ports
+      # directly, and only behind something else that adds TLS.
       - "${FARSTAR_BIND:-127.0.0.1}:8080:8080" # control plane API
       - "${FARSTAR_BIND:-127.0.0.1}:8081:8081" # relay: tunnels, sandbox API, previews
       - "${FARSTAR_BIND:-127.0.0.1}:8082:8082" # egress secret proxy
+    # The server writes only to /tmp. It runs as a non-root user and needs no
+    # capabilities: its ports are above 1024.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       # Probes GET /healthz on every mode this container runs.
       test: ["CMD", "farstar", "healthcheck"]

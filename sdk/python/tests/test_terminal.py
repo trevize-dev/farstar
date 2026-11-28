@@ -3,6 +3,7 @@
 import http
 import json
 import threading
+import time
 from typing import Any, Dict, Iterator, List
 
 import pytest
@@ -54,6 +55,14 @@ class PTYServer:
                 return
             elif message == b"vanish\n":
                 return  # close without reporting an exit code
+            elif message == b"flood\n":
+                # Output that never stops, until the client goes away.
+                try:
+                    while True:
+                        conn.send(b"x" * 1024)
+                        time.sleep(0.001)
+                except Exception:
+                    return
             else:
                 conn.send(b"echo:" + message)
 
@@ -165,3 +174,14 @@ def test_terminal_refreshes_a_rejected_token(h, pty):
     h.run(term.close())
     assert pty.auth == ["tok-create", "tok-1"]
     assert len(h.fake.minted) == 1
+
+
+def test_wait_times_out_while_output_keeps_arriving(h, pty):
+    sandbox = h.connect(relay_url=pty.url)
+    term = h.run(sandbox.terminal())
+    h.run(term.write("flood\n"))
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        h.run(term.wait(timeout=0.2))
+    assert time.monotonic() - started < 3
+    h.run(term.close())

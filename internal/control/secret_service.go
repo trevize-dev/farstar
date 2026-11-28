@@ -110,6 +110,9 @@ func (a secretAPI) PutSecret(ctx context.Context, req *connect.Request[farstarv1
 	if !secretNameRE.MatchString(m.GetName()) {
 		return nil, invalidArgument("the secret name must be 1-255 characters of a-z, A-Z, 0-9, '.', '_' or '-'")
 	}
+	if err := s.checkLimit(ctx, s.store.db, tenant, LimitSecrets, m.GetName()); err != nil {
+		return nil, err
+	}
 	w := secretWrite{TenantID: tenant, Name: m.GetName(), Env: m.GetEnv(), Description: m.GetDescription()}
 	if len(w.Description) > maxSecretDescription || strings.ContainsRune(w.Description, 0) {
 		return nil, invalidArgument("the description is longer than %d bytes", maxSecretDescription)
@@ -122,6 +125,10 @@ func (a secretAPI) PutSecret(ctx context.Context, req *connect.Request[farstarv1
 	}
 	if len(m.GetHosts()) == 0 {
 		return nil, invalidArgument("at least one host is required: a secret without hosts is never sent anywhere")
+	}
+	// Bound the list before the de-duplicating loop below looks at it.
+	if len(m.GetHosts()) > maxSecretHosts {
+		return nil, invalidArgument("a secret may have at most %d hosts", maxSecretHosts)
 	}
 	for _, h := range m.GetHosts() {
 		h = strings.ToLower(strings.TrimSpace(h))
@@ -333,6 +340,9 @@ func (a storeAPI) PutSecretStore(ctx context.Context, req *connect.Request[farst
 	s, tenant, m := a.s, tenantFrom(ctx), req.Msg
 	if !validName(m.GetName()) {
 		return nil, invalidArgument("the store name must be 1-63 characters of a-z, A-Z, 0-9, '.', '_' or '-'")
+	}
+	if err := s.checkLimit(ctx, s.store.db, tenant, LimitSecretStores, m.GetName()); err != nil {
+		return nil, err
 	}
 	var ttl time.Duration
 	if m.GetCacheTtl() != nil {

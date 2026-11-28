@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -128,13 +129,44 @@ func providerSpec(p *createPlan, caps provider.Capabilities, attempt int) provid
 // the request's: a caller that goes away does not abort its sandbox.
 func (s *Server) startProvision(p createPlan) <-chan struct{} {
 	done := make(chan struct{})
-	s.spawn(func(ctx context.Context) {
+	spawned := s.spawn(func(ctx context.Context) {
 		defer close(done)
 		if err := s.provision(ctx, p); err != nil {
 			s.log.Warn("sandbox was not created", "sandbox", p.sb.ID, "tenant", p.sb.TenantID, "error", err)
+			var cf *createFailure
+			if !errors.As(err, &cf) {
+				// A database error cut provision short. Do not leave the
+				// row PENDING or PROVISIONING for its caller to wait on.
+				s.abandonCreate(p.sb.TenantID, p.sb.ID)
+			}
 		}
 	})
+	if !spawned {
+		// The server is closing: nothing was created at a provider yet.
+		if _, _, err := s.store.failSandbox(context.Background(), p.sb.TenantID, p.sb.ID,
+			"the control plane shut down before the sandbox could be created", kindShutdown, true, 0); err != nil {
+			s.log.Warn("could not fail a sandbox at shutdown; the reconciler will", "sandbox", p.sb.ID, "error", err)
+		}
+		close(done)
+	}
 	return done
+}
+
+// abandonCreate fails a sandbox whose provision stopped on an error of the
+// control plane itself, queuing the delete of its provider sandbox, and tries
+// that delete. When the database is still unavailable the row stays as it is
+// and failStuck fails it later.
+func (s *Server) abandonCreate(tenant, id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.tune.deleteTimeout+10*time.Second)
+	defer cancel()
+	_, ok, err := s.store.failSandbox(ctx, tenant, id, "the control plane could not record the sandbox's progress", string(provider.KindUnavailable), false, s.tune.cleanupGrace)
+	if err != nil {
+		s.log.Error("could not fail an abandoned create; the reconciler will", "sandbox", id, "error", err)
+		return
+	}
+	if ok {
+		s.dropSandbox(ctx, tenant, id)
+	}
 }
 
 // provision takes a PENDING sandbox to RUNNING: it tries the placement
@@ -212,6 +244,11 @@ func (s *Server) provision(ctx context.Context, p createPlan) error {
 		if err != nil {
 			last = &createFailure{kind: string(provider.KindOf(err)), msg: err.Error()}
 			record(&row, started, last.kind, last.msg)
+			if isProviderError(err) && provider.KindOf(err) == provider.KindUnsupported {
+				// This provider lacks something the request needs; another
+				// may not. It says nothing about the connection's health.
+				continue
+			}
 			if !failsOver(err) {
 				break // the request can never succeed as written
 			}
@@ -219,9 +256,6 @@ func (s *Server) provision(ctx context.Context, p createPlan) error {
 				s.log.Error("could not record breaker failure", "connection", row.ID, "error", err)
 			}
 			continue
-		}
-		if err := s.store.breakerSuccess(bg, tenant, row.ID); err != nil {
-			s.log.Error("could not record breaker success", "connection", row.ID, "error", err)
 		}
 
 		// From here on a provider sandbox exists. Record it at once, so that
@@ -241,6 +275,12 @@ func (s *Server) provision(ctx context.Context, p createPlan) error {
 			tokenExpiry: tokenExpiry, caCert: p.caCert,
 		})
 		if berr == nil {
+			// Only a sandbox that came up all the way closes the breaker: a
+			// connection whose creates work but whose sandboxes never run
+			// the agent is not healthy.
+			if err := s.store.breakerSuccess(bg, tenant, row.ID); err != nil {
+				s.log.Error("could not record breaker success", "connection", row.ID, "error", err)
+			}
 			// The attempt is recorded before the state flips, so whoever
 			// sees RUNNING also sees the attempt that got it there.
 			record(&row, started, "", "")

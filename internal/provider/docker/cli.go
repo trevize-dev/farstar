@@ -59,11 +59,13 @@ func (d *Driver) docker(ctx context.Context, stdin io.Reader, args ...string) (r
 
 	err := cmd.Run()
 	res := result{stdout: stdout.buf.Bytes(), stderr: stderr.buf.Bytes()}
+	if err == nil {
+		// The CLI finished even if ctx ran out just after: report what it did,
+		// or a container it created would be lost.
+		return res, nil
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return res, ctxErr
-	}
-	if err == nil {
-		return res, nil
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) && exitErr.ExitCode() >= 0 {
@@ -152,17 +154,25 @@ func classify(msg string) provider.Kind {
 	return provider.KindUnavailable
 }
 
+// daemonPrefixes start the messages the docker CLI itself prints when it
+// cannot run an exec at all.
+var daemonPrefixes = []string{
+	"error response from daemon:",
+	"cannot connect to the docker daemon",
+	"failed to connect to the docker api",
+	"error during connect",
+}
+
 // isDaemonError reports whether a failed docker exec was rejected by docker
 // itself, as opposed to the command running and exiting non-zero. docker exec
 // uses the same exit status for both, so the CLI's own error prefixes are the
-// only signal.
+// only signal. Only the start of stderr counts: a command in the container
+// that prints "connection refused" (curl, nc, a database client) is an
+// ordinary failed command.
 func isDaemonError(stderr []byte) bool {
 	l := strings.ToLower(strings.TrimSpace(string(stderr)))
-	if strings.HasPrefix(l, "error response from daemon:") {
-		return true
-	}
-	for _, m := range unavailableMarks {
-		if strings.Contains(l, m) {
+	for _, p := range daemonPrefixes {
+		if strings.HasPrefix(l, p) {
 			return true
 		}
 	}

@@ -13,7 +13,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"farstar.sh/farstar/internal/provider"
@@ -75,7 +74,7 @@ type Driver struct {
 	// envdURL returns the envd base URL of a sandbox. Tests replace it.
 	envdURL func(sandboxID, domain string) string
 	// sessions caches the envd access token and domain per sandbox ID.
-	sessions sync.Map
+	sessions *provider.Cache[string, session]
 
 	readyTimeout time.Duration
 	readyBackoff time.Duration
@@ -99,7 +98,7 @@ func New(creds provider.Credentials) (*Driver, error) {
 	if domain == "" {
 		domain = defaultDomain
 	}
-	if strings.ContainsAny(domain, "/:@ ") {
+	if !provider.ValidHostname(domain) {
 		return nil, errf(op, provider.KindInvalid, "credential domain %q must be a bare host name", domain)
 	}
 	apiURL := strings.TrimRight(strings.TrimSpace(creds["api_url"]), "/")
@@ -142,7 +141,6 @@ func New(creds provider.Credentials) (*Driver, error) {
 		return nil, errf(op, provider.KindInvalid, "credential user %q is not a valid user name", user)
 	}
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
 	return &Driver{
 		apiKey:      apiKey,
 		apiURL:      apiURL,
@@ -151,8 +149,11 @@ func New(creds provider.Credentials) (*Driver, error) {
 		lifetime:    lifetime,
 		maxLifetime: longest,
 		// No client-wide timeout: command streams are long lived. Every
-		// call carries its own deadline through its context instead.
-		http:         &http.Client{Transport: transport},
+		// call carries its own deadline through its context instead. The
+		// client refuses redirects to another origin, so the API key and
+		// envd tokens never leave the host they were meant for.
+		http:         provider.NewHTTPClient(nil),
+		sessions:     provider.NewCache[string, session](maxSessions),
 		envdURL:      defaultEnvdURL,
 		readyTimeout: defaultReadyTimeout,
 		readyBackoff: 200 * time.Millisecond,

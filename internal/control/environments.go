@@ -153,6 +153,9 @@ func (a environmentAPI) PutEnvironment(ctx context.Context, req *connect.Request
 	if build < 0 || math.IsNaN(build) {
 		build = 0
 	}
+	if err := s.checkLimit(ctx, s.store.db, tenant, LimitEnvironments, m.GetName()); err != nil {
+		return nil, err
+	}
 	snap, err := s.store.snapshot(ctx, tenant, m.GetSnapshotId())
 	if errors.Is(err, errNotFound) {
 		return nil, notFound("snapshot %q not found", m.GetSnapshotId())

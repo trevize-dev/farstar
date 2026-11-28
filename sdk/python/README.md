@@ -142,8 +142,13 @@ with sandbox.terminal(cols=120, rows=40) as term:  # cmd defaults to the user's 
     print(term.exit_code)
 ```
 
-`term.wait()` discards output and returns the exit code. Async: `async with await
+`term.wait()` discards output and returns the exit code; `wait(timeout=...)` raises
+`TimeoutError` at the deadline even while output keeps arriving. Async: `async with await
 sandbox.terminal() as term`, `await term.write(...)`, `async for chunk in term`.
+
+The terminal's WebSocket does not go through `http_client`. Pass `ssl=` (an
+`ssl.SSLContext`) to trust a private CA for it; proxies come from `HTTPS_PROXY` and
+`HTTP_PROXY`.
 
 ### Previews
 
@@ -158,6 +163,23 @@ sandbox.preview_url(3000, token=True, ttl="30m")  # mints a ports-only token int
 
 With `token=True` the link opens in a browser: the relay moves the token into a cookie and
 redirects to the clean URL. Treat such a link as a credential until it expires.
+
+The preview domain must be a plain hostname, optionally with a port and a scheme
+(`http://preview.localhost:8080`). A domain with a path, a query, a fragment or user info
+raises `ValueError`, so a link and its token cannot be sent to another host.
+
+### Public ports
+
+A public port is reachable on a hostname of its own **without any Farstar token**: anyone
+with the URL reaches it. Only publish a port whose application authenticates its users
+itself. See [docs/public-ports.md](../../docs/public-ports.md).
+
+```python
+port = farstar.public_ports.publish(sandbox.id, 3000)  # again: the same hostname
+port.url  # use as given; do not build it from port.label
+farstar.public_ports.list()  # the tenant's; or list(sandbox.id)
+farstar.public_ports.unpublish(sandbox.id, 3000)  # revokes the hostname
+```
 
 ### Sandbox tokens and `Sandbox.connect`
 

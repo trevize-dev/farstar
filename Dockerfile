@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
 # Farstar server image.
 #
@@ -9,12 +9,16 @@
 # twice, plain and gzip-compressed: the control plane uploads the compressed
 # one when the sandbox can decompress it, which is about a third of the size.
 
-ARG GO_VERSION=1.27
-ARG ALPINE_VERSION=3.24
+# Base images are pinned by digest, so a rebuild uses exactly the same
+# toolchain and runtime until someone moves the pin on purpose. To update,
+# take the new digest from `docker buildx imagetools inspect <image>:<tag>`
+# and change tag and digest together. Override either with --build-arg.
+ARG GO_IMAGE=golang:1.27-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+ARG ALPINE_IMAGE=alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 # The build stage runs on the build machine's own platform and cross-compiles,
 # so multi-platform builds never run the Go toolchain under emulation.
-FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS build
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
 WORKDIR /src
 
 COPY go.mod go.sum ./
@@ -24,14 +28,15 @@ COPY . .
 
 ARG TARGETOS=linux
 ARG TARGETARCH
-# Reported by `farstar-agent version` and the agent's /v1/info.
+# Reported by `farstar version`, `farstar-agent version` and the agent's
+# /v1/info.
 ARG VERSION=dev
 ENV CGO_ENABLED=0
 
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     GOOS=$TARGETOS GOARCH=$TARGETARCH \
-      go build -trimpath -ldflags="-s -w" -o /out/farstar ./cmd/farstar
+      go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/farstar ./cmd/farstar
 
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
@@ -47,7 +52,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 # Alpine rather than distroless: the container health check needs an HTTP
 # client (busybox wget), and Kubernetes preStop hooks need `sleep`.
-FROM alpine:${ALPINE_VERSION}
+FROM ${ALPINE_IMAGE}
 
 RUN addgroup -S -g 65532 farstar \
  && adduser -S -D -H -u 65532 -G farstar -s /sbin/nologin farstar

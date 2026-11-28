@@ -14,7 +14,9 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/http/httputil"
+	"net/netip"
 	"net/textproto"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,9 +61,21 @@ type Config struct {
 	// HandshakeTimeout bounds the TLS handshake with the sandbox. Zero
 	// means 10 seconds.
 	HandshakeTimeout time.Duration
+	// UpstreamResponseTimeout bounds the wait for an upstream's response
+	// headers after the request was sent. Streaming bodies are not
+	// limited. Zero means 10 minutes, which leaves room for slow
+	// non-streaming API calls.
+	UpstreamResponseTimeout time.Duration
+	// MaxTunnelsPerSandbox bounds the CONNECT tunnels one sandbox can have
+	// open at once; more are refused with 429. Zero means 256.
+	MaxTunnelsPerSandbox int
 	// Now is the clock used for token expiry and audit times. Nil means
 	// time.Now.
 	Now func() time.Time
+	// Meter, when set, is told the bytes each tunnel moves, both ways, as
+	// they flow, with the tenant of the sandbox's token. It must be fast:
+	// it runs on every read and write of a tunnel.
+	Meter func(tenant string, n int64)
 }
 
 // Validate reports why the configuration cannot be used, or nil.
@@ -100,6 +114,30 @@ type Proxy struct {
 	baseCtx   context.Context
 	cancel    context.CancelFunc
 	draining  atomic.Bool
+
+	tunnelsMu sync.Mutex
+	tunnels   map[string]int // sandbox ID -> open CONNECT tunnels
+}
+
+// acquireTunnel counts a new tunnel of the sandbox, or reports false when it
+// has the most it may have. The returned function releases it, once.
+func (p *Proxy) acquireTunnel(sandbox string) (func(), bool) {
+	p.tunnelsMu.Lock()
+	defer p.tunnelsMu.Unlock()
+	if p.tunnels[sandbox] >= p.cfg.MaxTunnelsPerSandbox {
+		return nil, false
+	}
+	p.tunnels[sandbox]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.tunnelsMu.Lock()
+			if p.tunnels[sandbox]--; p.tunnels[sandbox] <= 0 {
+				delete(p.tunnels, sandbox)
+			}
+			p.tunnelsMu.Unlock()
+		})
+	}, true
 }
 
 // connInfo describes an established tunnel.
@@ -116,6 +154,7 @@ type ctxKey int
 const (
 	connInfoKey ctxKey = iota
 	reqStateKey
+	tunnelConnKey
 )
 
 type reqState struct {
@@ -147,10 +186,16 @@ func New(cfg Config) *Proxy {
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = 10 * time.Second
 	}
+	if cfg.UpstreamResponseTimeout <= 0 {
+		cfg.UpstreamResponseTimeout = 10 * time.Minute
+	}
+	if cfg.MaxTunnelsPerSandbox <= 0 {
+		cfg.MaxTunnelsPerSandbox = 256
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	p := &Proxy{cfg: cfg, mitmLn: newChanListener(), live: liveSet{m: map[*trackedConn]struct{}{}}}
+	p := &Proxy{cfg: cfg, mitmLn: newChanListener(), live: liveSet{m: map[*trackedConn]struct{}{}}, tunnels: map[string]int{}}
 	p.baseCtx, p.cancel = context.WithCancel(context.Background())
 	p.transport = &http.Transport{
 		DialContext:       cfg.Dial,
@@ -160,12 +205,14 @@ func New(cfg Config) *Proxy {
 		// transparently: it decides by the first Content-Encoding line
 		// only and then deletes them all, hiding stacked codings from
 		// the scrubber. Every coding decision is made in scrubBody.
-		DisableCompression:    true,
-		MaxIdleConns:          200,
-		MaxIdleConnsPerHost:   20,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ExpectContinueTimeout: time.Second,
+		DisableCompression:     true,
+		MaxIdleConns:           200,
+		MaxIdleConnsPerHost:    20,
+		IdleConnTimeout:        90 * time.Second,
+		TLSHandshakeTimeout:    15 * time.Second,
+		ExpectContinueTimeout:  time.Second,
+		ResponseHeaderTimeout:  cfg.UpstreamResponseTimeout,
+		MaxResponseHeaderBytes: 1 << 20,
 	}
 	errLog := log.New(&slogWriter{logger: cfg.Logger}, "", 0)
 	p.rp = &httputil.ReverseProxy{
@@ -208,7 +255,8 @@ func New(cfg Config) *Proxy {
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			if v, ok := p.conns.Load(c); ok {
 				if info, ok := v.(connInfo); ok {
-					return context.WithValue(ctx, connInfoKey, info)
+					ctx = context.WithValue(ctx, connInfoKey, info)
+					return context.WithValue(ctx, tunnelConnKey, c)
 				}
 			}
 			return ctx
@@ -348,26 +396,29 @@ func (p *Proxy) authenticate(r *http.Request) (token.Claims, string) {
 }
 
 // resolve fetches and validates the sandbox's grant. On failure it returns a
-// nil grant and the error code: CodeNoGrant, CodeResolver or CodeInvalidGrant.
-func (p *Proxy) resolve(ctx context.Context, sb Sandbox) (g *Grant, code string) {
+// nil grant and the error code: CodeNoGrant, CodeResolver, CodeInvalidGrant,
+// or the code of a Refusal, which is then also returned.
+func (p *Proxy) resolve(ctx context.Context, sb Sandbox) (g *Grant, code string, refusal *Refusal) {
 	g, err := p.cfg.Resolver.Resolve(ctx, sb)
 	switch {
+	case errors.As(err, &refusal):
+		return nil, refusal.Code, refusal
 	case errors.Is(err, ErrNoGrant):
-		return nil, CodeNoGrant
+		return nil, CodeNoGrant, nil
 	case err != nil:
 		if ctx.Err() == nil {
 			p.cfg.Logger.Error("egress: resolve failed", "sandbox", sb.ID, "error", err.Error())
 		}
-		return nil, CodeResolver
+		return nil, CodeResolver, nil
 	case g == nil:
 		p.cfg.Logger.Error("egress: resolver returned neither a grant nor an error", "sandbox", sb.ID)
-		return nil, CodeResolver
+		return nil, CodeResolver, nil
 	}
 	if err := g.Validate(); err != nil {
 		p.cfg.Logger.Error("egress: invalid grant", "sandbox", sb.ID, "grant", g.ID, "error", err.Error())
-		return nil, CodeInvalidGrant
+		return nil, CodeInvalidGrant, nil
 	}
-	return g, ""
+	return g, "", nil
 }
 
 // ServeHTTP handles one proxy request: a CONNECT, a plain-HTTP absolute-form
@@ -386,7 +437,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		rec.Host = normalizeHost(r.URL.Hostname())
 		rec.Port = r.URL.Port()
-		rec.Path = r.URL.Path
+		rec.Path = requestPath(r.URL)
 	}
 
 	claims, code := p.authenticate(r)
@@ -400,10 +451,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sb := Sandbox{ID: claims.Sandbox, Tenant: claims.Tenant}
 	rec.Sandbox, rec.Tenant = sb.ID, sb.Tenant
 
-	g, code := p.resolve(r.Context(), sb)
-	switch code {
-	case "":
-	case CodeNoGrant:
+	g, code, refusal := p.resolve(r.Context(), sb)
+	switch {
+	case code == "":
+	case refusal != nil:
+		rec.Error = code
+		status := refusal.Status
+		if status < 400 || status > 599 {
+			status = http.StatusForbidden
+		}
+		p.reply(w, r, rec, status, refusal.Reason)
+		return
+	case code == CodeNoGrant:
 		rec.Error = code
 		p.reply(w, r, rec, http.StatusForbidden, "this sandbox has no egress grant")
 		return
@@ -422,13 +481,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host, port, ok := parseConnectTarget(r.Host)
+	if ok && r.URL.Host != "" && r.URL.Host != r.Host {
+		ok = false // the request line and the Host header disagree
+	}
 	if !ok {
 		rec.Error = CodeBadRequest
 		p.reply(w, r, rec, http.StatusBadRequest, "CONNECT needs host:port")
 		return
 	}
 	rec.Host, rec.Port = host, port
-	if port != "443" || !g.AllowsHost(host) {
+	if _, err := netip.ParseAddr(host); err == nil || port != "443" || !g.AllowsHost(host) {
 		p.forbid(w, r, rec)
 		return
 	}
@@ -439,7 +501,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.reply(w, r, rec, http.StatusBadGateway, "the grant's CA does not cover "+host)
 		return
 	}
-	p.intercept(w, r, g, connInfo{sandbox: sb, expires: claims.Expires, grantID: g.ID, host: host, port: port}, rec)
+	release, ok := p.acquireTunnel(sb.ID)
+	if !ok {
+		rec.Error = CodeTooManyTunnels
+		p.reply(w, r, rec, http.StatusTooManyRequests, "this sandbox has too many tunnels open")
+		return
+	}
+	p.intercept(w, r, g, connInfo{sandbox: sb, expires: claims.Expires, grantID: g.ID, host: host, port: port}, rec, release)
 }
 
 func (p *Proxy) serveHealth(w http.ResponseWriter) {
@@ -509,9 +577,10 @@ const connectEstablished = "HTTP/1.1 200 Connection Established\r\n\r\n"
 
 // intercept answers the CONNECT, terminates the sandbox's TLS with a leaf
 // from the grant CA and hands the connection to the tunnel server.
-func (p *Proxy) intercept(w http.ResponseWriter, r *http.Request, g *Grant, info connInfo, rec Record) {
+func (p *Proxy) intercept(w http.ResponseWriter, r *http.Request, g *Grant, info connInfo, rec Record, release func()) {
 	c, brw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
+		release()
 		rec.Error = CodeHTTPVersion
 		p.reply(w, r, rec, http.StatusHTTPVersionNotSupported, "CONNECT needs an HTTP/1.1 connection to the proxy")
 		return
@@ -519,8 +588,15 @@ func (p *Proxy) intercept(w http.ResponseWriter, r *http.Request, g *Grant, info
 	// Deadlines set by the server for the CONNECT head must not outlive
 	// the hijack.
 	_ = c.SetDeadline(time.Time{})
-	raw := p.live.track(withBuffered(c, brw.Reader))
-	if _, err := io.WriteString(raw, connectEstablished); err != nil {
+	raw := p.live.track(p.metered(withBuffered(c, brw.Reader), info.sandbox.Tenant), release)
+	// A client that does not read must not hold the goroutine forever.
+	_ = raw.SetWriteDeadline(time.Now().Add(p.cfg.HandshakeTimeout))
+	_, err = io.WriteString(raw, connectEstablished)
+	_ = raw.SetWriteDeadline(time.Time{})
+	if err != nil {
+		rec.Status = http.StatusOK
+		rec.Error = CodeClientGone
+		p.audit(p.baseCtx, rec)
 		_ = raw.Close()
 		return
 	}
@@ -568,7 +644,7 @@ func (p *Proxy) serveTunnel(w http.ResponseWriter, r *http.Request) {
 		Host:      info.host,
 		Port:      info.port,
 		Method:    r.Method,
-		Path:      r.URL.Path,
+		Path:      requestPath(r.URL),
 		WebSocket: isWebSocketUpgrade(r),
 	}
 	if info.host == "" {
@@ -584,8 +660,11 @@ func (p *Proxy) serveTunnel(w http.ResponseWriter, r *http.Request) {
 		p.refuse(w, r, rec, problem{CodeTokenExpired, "the sandbox token has expired"}, true)
 		return
 	}
-	g, code := p.resolve(r.Context(), info.sandbox)
+	g, code, refusal := p.resolve(r.Context(), info.sandbox)
 	switch {
+	case refusal != nil:
+		p.refuse(w, r, rec, problem{code, refusal.Reason}, true)
+		return
 	case code == CodeNoGrant:
 		p.refuse(w, r, rec, problem{CodeGrantRevoked, "the sandbox's egress grant was revoked or has expired"}, true)
 		return
@@ -603,6 +682,7 @@ func (p *Proxy) serveTunnel(w http.ResponseWriter, r *http.Request) {
 		rec.Status = http.StatusMisdirectedRequest
 		rec.Error = CodeMisdirected
 		p.audit(r.Context(), rec)
+		w.Header().Set(ErrorHeader, CodeMisdirected)
 		http.Error(w, "farstar-egress: Host does not match the CONNECT target", http.StatusMisdirectedRequest)
 		return
 	}
@@ -614,6 +694,10 @@ func (p *Proxy) serveTunnel(w http.ResponseWriter, r *http.Request) {
 		p.refuse(w, r, rec, *pb, false)
 		return
 	}
+	// Headers the reverse proxy drops before the upstream (Proxy-*, and
+	// those Connection names) go first, so nothing is swapped into them
+	// and audited as sent.
+	dropHopHeaders(r.Header)
 	if pb := checkHeaders(r.Header, info.host, g); pb != nil {
 		p.refuse(w, r, rec, *pb, false)
 		return
@@ -650,7 +734,20 @@ func (p *Proxy) refuse(w http.ResponseWriter, r *http.Request, rec Record, pb pr
 	rec.Status = http.StatusBadGateway
 	rec.Error = pb.code
 	p.audit(r.Context(), rec)
+	if closeConn && r.ProtoMajor >= 2 {
+		// HTTP/2 has no "Connection: close": the tunnel, which may carry
+		// other streams of the same expired token or revoked grant, is
+		// closed once this answer had time to go out.
+		_ = http.NewResponseController(w).Flush()
+		if c, ok := r.Context().Value(tunnelConnKey).(net.Conn); ok {
+			time.AfterFunc(h2CloseDelay, func() { _ = c.Close() })
+		}
+	}
 }
+
+// h2CloseDelay is how long an HTTP/2 tunnel that must end stays open after
+// its last answer was flushed, so the answer reaches the client first.
+const h2CloseDelay = 100 * time.Millisecond
 
 // errUnscrubbable fails a response whose content coding the proxy cannot
 // decode: it could carry a real value the scrubber would miss.
@@ -768,9 +865,27 @@ func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) 
 	p.refuse(w, r, st.record, pb, false)
 }
 
+// parseConnectTarget splits a CONNECT authority into a host and a port. The
+// host is a concrete DNS host name, the name the proxy signs a certificate
+// for, or an IP address, which no grant allows: wildcards ("*.example.com"
+// would get a wildcard leaf), a name in brackets, empty labels and
+// characters outside DNS labels are refused.
 func parseConnectTarget(authority string) (host, port string, ok bool) {
 	host, port, err := net.SplitHostPort(authority)
 	if err != nil {
+		return "", "", false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		// Brackets around IPv6 only, and no zone.
+		if ip.Zone() != "" || ip.Is6() != strings.HasPrefix(authority, "[") {
+			return "", "", false
+		}
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+			return "", "", false
+		}
+		return ip.String(), port, true
+	}
+	if strings.HasPrefix(authority, "[") {
 		return "", "", false
 	}
 	n, err := strconv.Atoi(port)
@@ -778,13 +893,37 @@ func parseConnectTarget(authority string) (host, port string, ok bool) {
 		return "", "", false
 	}
 	host = normalizeHost(host)
-	if host == "" {
+	if !validHostName(host) {
 		return "", "", false
 	}
 	return host, port, true
 }
 
+// validHostName reports whether host (lowercase, without its trailing dot)
+// is a concrete DNS host name: no wildcard, not an IP address, labels of
+// letters, digits, "_" and inner "-", at most 253 characters.
+func validHostName(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if !validLabel(label) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameAuthority reports whether a Host header inside a tunnel names the
+// CONNECT target. Brackets (an IP literal's form) and anything that is not
+// the target name itself, such as a second trailing dot, never match.
 func sameAuthority(hostHeader, host, port string) bool {
+	if strings.ContainsAny(hostHeader, "[]") {
+		return false
+	}
 	h := hostHeader
 	if hh, pp, err := net.SplitHostPort(hostHeader); err == nil {
 		if pp != port {
@@ -792,7 +931,33 @@ func sameAuthority(hostHeader, host, port string) bool {
 		}
 		h = hh
 	}
-	return normalizeHost(h) == host
+	h = normalizeHost(h)
+	return validHostName(h) && h == host
+}
+
+// dropHopHeaders removes what the reverse proxy would not forward anyway:
+// the Proxy-* headers, Keep-Alive and every header the Connection header
+// names, except Upgrade, which a WebSocket handshake needs.
+func dropHopHeaders(h http.Header) {
+	for _, v := range h.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if n := textproto.TrimString(tok); n != "" && !strings.EqualFold(n, "upgrade") && !strings.EqualFold(n, "connection") {
+				h.Del(n)
+			}
+		}
+	}
+	for _, n := range []string{"Proxy-Authorization", "Proxy-Authenticate", "Proxy-Connection", "Keep-Alive"} {
+		h.Del(n)
+	}
+}
+
+// requestPath is the path of a request for the audit record: the opaque
+// form when the request line used one.
+func requestPath(u *url.URL) string {
+	if u.Opaque != "" {
+		return u.Opaque
+	}
+	return u.Path
 }
 
 func connectionHasUpgrade(r *http.Request) bool {

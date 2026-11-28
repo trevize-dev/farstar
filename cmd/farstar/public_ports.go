@@ -45,12 +45,34 @@ func (p *publicPorts) bound() bool {
 // process.
 var controlReady func(cp *control.Server)
 
-// bindPublicPorts wires public ports for a relay in this process.
-func bindPublicPorts(pp *publicPorts, rl *relay.Relay) {
+// bindPublicPorts wires public ports and the tenant policy for a relay in
+// this process.
+func bindPublicPorts(pp *publicPorts, rl *relay.Relay, tp *tenantPolicy) {
 	controlReady = func(cp *control.Server) {
 		pp.set(cp.PublicPortResolver())
 		cp.OnPublicPortRevoked(rl.ForgetPublicPort)
+		tp.set(cp.TenantGate().RelayPolicy())
 	}
+}
+
+// bindStandaloneTenants gives a relay without a control plane beside it a
+// tenant gate on the database, when it has one; without it, the relay
+// neither refuses suspended tenants nor counts traffic.
+func bindStandaloneTenants(ctx context.Context, tp *tenantPolicy, gs *gates, log *slog.Logger) {
+	if tp.get() != nil {
+		return
+	}
+	dbURL := os.Getenv("FARSTAR_DATABASE_URL")
+	if dbURL == "" {
+		log.Info("tenant limits are off on this relay: it has no FARSTAR_DATABASE_URL")
+		return
+	}
+	gate, err := gs.standalone(ctx, dbURL, log)
+	if err != nil {
+		log.Error("tenant limits are off on this relay", "error", err)
+		return
+	}
+	tp.set(gate.RelayPolicy())
 }
 
 // bindStandalonePublicPorts gives a relay without a control plane beside it

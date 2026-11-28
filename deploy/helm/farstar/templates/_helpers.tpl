@@ -31,16 +31,73 @@ app.kubernetes.io/component: {{ . }}
 {{- end }}
 {{- end }}
 
+{{/* ServiceAccount of one mode. Pass (dict "root" $ "component" "relay"). */}}
 {{- define "farstar.serviceAccountName" -}}
-{{- if .Values.serviceAccount.create }}
-{{- default (include "farstar.fullname" .) .Values.serviceAccount.name }}
+{{- $root := .root -}}
+{{- if $root.Values.serviceAccount.name }}
+{{- $root.Values.serviceAccount.name }}
+{{- else if $root.Values.serviceAccount.create }}
+{{- printf "%s-%s" (include "farstar.fullname" $root) .component }}
 {{- else }}
-{{- default "default" .Values.serviceAccount.name }}
+{{- "default" }}
 {{- end }}
 {{- end }}
 
+{{/* Secret one mode reads. Pass (dict "root" $ "component" "relay"). */}}
 {{- define "farstar.secretName" -}}
-{{- default (include "farstar.fullname" .) .Values.secrets.existingSecret }}
+{{- $root := .root -}}
+{{- $own := index $root.Values.secrets.existingSecrets .component | default "" }}
+{{- if $own }}
+{{- $own }}
+{{- else if $root.Values.secrets.existingSecret }}
+{{- $root.Values.secrets.existingSecret }}
+{{- else }}
+{{- printf "%s-%s" (include "farstar.fullname" $root) .component }}
+{{- end }}
+{{- end }}
+
+{{/* Whether the chart creates the Secret of one mode: "true" or "". */}}
+{{- define "farstar.chartSecret" -}}
+{{- $root := .root -}}
+{{- $own := index $root.Values.secrets.existingSecrets .component | default "" }}
+{{- if and (not $own) (not $root.Values.secrets.existingSecret) }}true{{ end }}
+{{- end }}
+
+{{/*
+stringData of the chart-managed Secret of one mode: only the keys that mode
+reads. Its hash is the mode's checksum/secret annotation, so a change
+restarts only the modes that read the changed value.
+*/}}
+{{- define "farstar.secretData" -}}
+{{- $root := .root -}}
+{{- $s := $root.Values.secrets -}}
+{{- $missing := "(or set secrets.existingSecret or secrets.existingSecrets)" -}}
+{{- if eq .component "control" }}
+signing-key: {{ required (printf "secrets.signingKey is required %s" $missing) $s.signingKey | quote }}
+{{- end }}
+{{- if or (eq .component "relay") (eq .component "egress") }}
+verify-key: {{ required (printf "secrets.verifyKey is required %s" $missing) $s.verifyKey | quote }}
+{{- end }}
+{{- if or (eq .component "control") (eq .component "egress") }}
+{{- if not (or $s.encryptionKeys $s.encryptionKey) }}
+{{- fail (printf "secrets.encryptionKeys (or the legacy secrets.encryptionKey) is required %s" $missing) }}
+{{- end }}
+{{- with $s.encryptionKeys }}
+encryption-keys: {{ . | quote }}
+{{- end }}
+{{- with $s.encryptionKey }}
+encryption-key: {{ . | quote }}
+{{- end }}
+database-url: {{ required (printf "secrets.databaseUrl is required %s" $missing) $s.databaseUrl | quote }}
+{{- end }}
+{{- if and (eq .component "relay") $root.Values.relay.peers.enabled }}
+relay-peer-key: {{ required (printf "secrets.relayPeerKey is required while relay.peers.enabled %s" $missing) $s.relayPeerKey | quote }}
+{{- end }}
+{{- end }}
+
+{{/* The headless Service that lists every relay pod. */}}
+{{- define "farstar.relayPeersService" -}}
+{{- printf "%s-relay-peers" (include "farstar.fullname" .) }}
 {{- end }}
 
 {{- define "farstar.image" -}}
@@ -48,12 +105,12 @@ app.kubernetes.io/component: {{ . }}
 {{- printf "%s:%s" $repo (default .Chart.AppVersion .Values.image.tag) }}
 {{- end }}
 
-{{/* An env entry read from the Secret. Pass (dict "root" $ "name" "FARSTAR_X" "key" "x" "optional" false). */}}
+{{/* An env entry read from a mode's Secret. Pass (dict "root" $ "component" "relay" "name" "FARSTAR_X" "key" "x" "optional" false). */}}
 {{- define "farstar.secretEnv" -}}
 - name: {{ .name }}
   valueFrom:
     secretKeyRef:
-      name: {{ include "farstar.secretName" .root }}
+      name: {{ include "farstar.secretName" (dict "root" .root "component" .component) }}
       key: {{ .key }}
       {{- if .optional }}
       optional: true
@@ -70,52 +127,62 @@ app.kubernetes.io/component: {{ . }}
 {{- end }}
 {{- end }}
 
-{{- define "farstar.egressPublicUrl" -}}
-{{- if .Values.config.egressPublicUrl }}
-{{- .Values.config.egressPublicUrl }}
-{{- else if and .Values.ingress.enabled .Values.ingress.egress.enabled .Values.ingress.egress.host }}
-{{- printf "https://%s" .Values.ingress.egress.host }}
-{{- end }}
-{{- end }}
 
 {{/* Environment of one mode. Pass (dict "root" $ "component" "relay"). */}}
 {{- define "farstar.env" -}}
 {{- $root := .root -}}
+{{- $c := .component -}}
+{{- $cfg := $root.Values.config -}}
 - name: FARSTAR_MODES
-  value: {{ .component | quote }}
+  value: {{ $c | quote }}
 - name: FARSTAR_LOG_LEVEL
-  value: {{ $root.Values.config.logLevel | quote }}
-{{- if eq .component "control" }}
+  value: {{ $cfg.logLevel | quote }}
+{{- if eq $c "control" }}
 - name: FARSTAR_CONTROL_ADDR
   value: ":8080"
 - name: FARSTAR_RELAY_PUBLIC_URL
   value: {{ include "farstar.relayPublicUrl" $root | quote }}
-{{- with (include "farstar.egressPublicUrl" $root) }}
+{{- with $cfg.egressPublicUrl }}
 - name: FARSTAR_EGRESS_PUBLIC_URL
   value: {{ . | quote }}
 {{- end }}
-{{- with $root.Values.config.previewDomain }}
+{{- with $cfg.previewDomain }}
 - name: FARSTAR_PREVIEW_DOMAIN
   value: {{ . | quote }}
 {{- end }}
-{{ include "farstar.secretEnv" (dict "root" $root "name" "FARSTAR_DATABASE_URL" "key" "database-url") }}
-{{ include "farstar.secretEnv" (dict "root" $root "name" "FARSTAR_SIGNING_KEY" "key" "signing-key") }}
-{{ include "farstar.secretEnv" (dict "root" $root "name" "FARSTAR_ENCRYPTION_KEY" "key" "encryption-key") }}
-{{ include "farstar.secretEnv" (dict "root" $root "name" "FARSTAR_CLICKHOUSE_URL" "key" "clickhouse-url" "optional" true) }}
-{{- else if eq .component "relay" }}
+{{- with $cfg.machineProviders }}
+- name: FARSTAR_MACHINE_PROVIDERS
+  value: {{ . | quote }}
+{{- end }}
+{{ include "farstar.secretEnv" (dict "root" $root "component" $c "name" "FARSTAR_DATABASE_URL" "key" "database-url") }}
+{{ include "farstar.secretEnv" (dict "root" $root "component" $c "name" "FARSTAR_SIGNING_KEY" "key" "signing-key") }}
+{{- else if eq $c "relay" }}
 - name: FARSTAR_RELAY_ADDR
   value: ":8081"
-{{- with $root.Values.config.previewDomain }}
+{{- with $cfg.previewDomain }}
 - name: FARSTAR_PREVIEW_DOMAIN
   value: {{ . | quote }}
 {{- end }}
-{{ include "farstar.secretEnv" (dict "root" $root "name" "FARSTAR_VERIFY_KEY" "key" "verify-key") }}
-{{- else if eq .component "egress" }}
+{{ include "farstar.secretEnv" (dict "root" $root "component" $c "name" "FARSTAR_VERIFY_KEY" "key" "verify-key") }}
+{{- if $root.Values.relay.peers.enabled }}
+- name: FARSTAR_RELAY_PEER_DNS
+  value: {{ printf "%s.%s.svc" (include "farstar.relayPeersService" $root) $root.Release.Namespace | quote }}
+{{ include "farstar.secretEnv" (dict "root" $root "component" $c "name" "FARSTAR_RELAY_PEER_KEY" "key" "relay-peer-key") }}
+{{- end }}
+{{- else if eq $c "egress" }}
 - name: FARSTAR_EGRESS_ADDR
   value: ":8082"
-{{ include "farstar.secretEnv" (dict "root" $root "name" "FARSTAR_DATABASE_URL" "key" "database-url") }}
-{{ include "farstar.secretEnv" (dict "root" $root "name" "FARSTAR_VERIFY_KEY" "key" "verify-key") }}
-{{ include "farstar.secretEnv" (dict "root" $root "name" "FARSTAR_ENCRYPTION_KEY" "key" "encryption-key") }}
+{{ include "farstar.secretEnv" (dict "root" $root "component" $c "name" "FARSTAR_DATABASE_URL" "key" "database-url") }}
+{{ include "farstar.secretEnv" (dict "root" $root "component" $c "name" "FARSTAR_VERIFY_KEY" "key" "verify-key") }}
+{{- end }}
+{{- if or (eq $c "control") (eq $c "egress") }}
+{{- /* Either may be missing: the server needs at least one and says so. */}}
+{{ include "farstar.secretEnv" (dict "root" $root "component" $c "name" "FARSTAR_ENCRYPTION_KEYS" "key" "encryption-keys" "optional" true) }}
+{{ include "farstar.secretEnv" (dict "root" $root "component" $c "name" "FARSTAR_ENCRYPTION_KEY" "key" "encryption-key" "optional" true) }}
+{{- if $cfg.secretStoreAllowPrivate }}
+- name: FARSTAR_SECRET_STORE_ALLOW_PRIVATE
+  value: "true"
+{{- end }}
 {{- end }}
 {{- end }}
 

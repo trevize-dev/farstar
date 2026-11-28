@@ -192,6 +192,9 @@ func TestTokenRefused(t *testing.T) {
 	}
 	valid := h.egressToken()
 	tampered := valid[:len(valid)-2] + "AA"
+	if tampered == valid {
+		tampered = valid[:len(valid)-2] + "QA"
+	}
 	cases := []struct {
 		name string
 		auth string
@@ -578,8 +581,8 @@ func TestHostHeaderMustMatchConnectTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.StatusCode != http.StatusMisdirectedRequest {
-		t.Errorf("status = %d, want 421", resp.StatusCode)
+	if resp.StatusCode != http.StatusMisdirectedRequest || resp.Header.Get(ErrorHeader) != CodeMisdirected {
+		t.Errorf("status = %d, code = %q, want 421 %s", resp.StatusCode, resp.Header.Get(ErrorHeader), CodeMisdirected)
 	}
 	if len(h.requests()) != 0 {
 		t.Error("the misdirected request reached the upstream")

@@ -40,14 +40,23 @@ func serverCommand(ctx context.Context, args []string) error {
 		return rekeyCommand(ctx, args[1:])
 	case "keys":
 		return keysCommand(ctx, args[1:])
+	case "tenants":
+		return tenantsCommand(ctx, args[1:])
+	case "takedown":
+		return takedownCommand(ctx, args[1:])
+	case "audit":
+		return auditCommand(ctx, args[1:])
 	case "-h", "--help", "help":
 		fmt.Println(`usage:
-  farstar server          run the server (modes from FARSTAR_MODES)
-  farstar server rekey    re-seal every stored value under the primary key
-  farstar server keys     count stored values per encryption key ID`)
+  farstar server            run the server (modes from FARSTAR_MODES)
+  farstar server rekey      re-seal every stored value under the primary key
+  farstar server keys       count stored values per encryption key ID
+  farstar server tenants    list, inspect, limit, suspend and delete tenants
+  farstar server takedown   take a public port or a sandbox down (abuse reports)
+  farstar server audit      list the audit trail of operator and account actions`)
 		return nil
 	}
-	return fmt.Errorf("server: unknown subcommand %q (try: rekey, keys)", args[0])
+	return fmt.Errorf("server: unknown subcommand %q (try: rekey, keys, tenants, takedown, audit)", args[0])
 }
 
 // rekeyCommand re-seals stored values under the primary key of

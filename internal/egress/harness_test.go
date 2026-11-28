@@ -142,6 +142,10 @@ type harnessOpts struct {
 	dial DialFunc
 	// resolver wraps the memory resolver.
 	resolver func(*MemoryResolver) GrantResolver
+	// maxTunnels sets Config.MaxTunnelsPerSandbox.
+	maxTunnels int
+	// meter sets Config.Meter.
+	meter func(tenant string, n int64)
 }
 
 // testPKI is a stand-in for the public web PKI: a root plus one server
@@ -276,6 +280,9 @@ func newHarness(t *testing.T, opts harnessOpts) *harness {
 		UpstreamRoots: upstreamRoots,
 		Dial:          dial,
 		Now:           h.now,
+
+		MaxTunnelsPerSandbox: opts.maxTunnels,
+		Meter:                opts.meter,
 	})
 	t.Cleanup(func() { _ = h.proxy.Close() })
 

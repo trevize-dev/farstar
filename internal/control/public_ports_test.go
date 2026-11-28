@@ -49,7 +49,7 @@ func TestPublicPorts(t *testing.T) {
 	if err != nil || other.Label == pp.Label {
 		t.Errorf("second port = %+v, %v", other, err)
 	}
-	if got, err := resolver.ResolvePublicPort(ctx, pp.Label); err != nil || got != (relay.PublicPort{Sandbox: sb.Id, Port: 3773}) {
+	if got, err := resolver.ResolvePublicPort(ctx, pp.Label); err != nil || got != (relay.PublicPort{Sandbox: sb.Id, Port: 3773, Tenant: tn.id}) {
 		t.Errorf("resolve = %+v, %v", got, err)
 	}
 	if _, err := resolver.ResolvePublicPort(ctx, "pp"+strings.Repeat("a", 26)); !errors.Is(err, relay.ErrNoPublicPort) {

@@ -106,6 +106,9 @@ const (
 	// Recent creates failed; the connection is skipped during placement until
 	// a trial create succeeds.
 	ConnectionHealth_CONNECTION_HEALTH_UNHEALTHY ConnectionHealth = 2
+	// The provider refused the connection's OAuth refresh token: sign in
+	// with the provider again (farstar login --boat).
+	ConnectionHealth_CONNECTION_HEALTH_NEEDS_SIGN_IN ConnectionHealth = 3
 )
 
 // Enum value maps for ConnectionHealth.
@@ -114,11 +117,13 @@ var (
 		0: "CONNECTION_HEALTH_UNSPECIFIED",
 		1: "CONNECTION_HEALTH_HEALTHY",
 		2: "CONNECTION_HEALTH_UNHEALTHY",
+		3: "CONNECTION_HEALTH_NEEDS_SIGN_IN",
 	}
 	ConnectionHealth_value = map[string]int32{
-		"CONNECTION_HEALTH_UNSPECIFIED": 0,
-		"CONNECTION_HEALTH_HEALTHY":     1,
-		"CONNECTION_HEALTH_UNHEALTHY":   2,
+		"CONNECTION_HEALTH_UNSPECIFIED":   0,
+		"CONNECTION_HEALTH_HEALTHY":       1,
+		"CONNECTION_HEALTH_UNHEALTHY":     2,
+		"CONNECTION_HEALTH_NEEDS_SIGN_IN": 3,
 	}
 )
 
@@ -774,6 +779,8 @@ type CreateSandboxResponse struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Sandbox *Sandbox               `protobuf:"bytes,1,opt,name=sandbox,proto3" json:"sandbox,omitempty"`
 	// A sandbox token with the exec, files and ports scopes, for the relay.
+	// It never outlives the sandbox, and is empty when the sandbox is already
+	// DELETED or past its expiry.
 	Token          string                 `protobuf:"bytes,2,opt,name=token,proto3" json:"token,omitempty"`
 	TokenExpiresAt *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=token_expires_at,json=tokenExpiresAt,proto3" json:"token_expires_at,omitempty"`
 	unknownFields  protoimpl.UnknownFields
@@ -1300,7 +1307,7 @@ func (x *StartSandboxResponse) GetSandbox() *Sandbox {
 type CreateSandboxTokenRequest struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	// Any of "exec", "files", "ports".
+	// Any of "exec", "files", "ports", "desktop", "desktop:view".
 	Scopes []string `protobuf:"bytes,2,rep,name=scopes,proto3" json:"scopes,omitempty"`
 	// Defaults to one hour; capped by the server.
 	Ttl           *durationpb.Duration `protobuf:"bytes,3,opt,name=ttl,proto3" json:"ttl,omitempty"`
@@ -7390,11 +7397,12 @@ const file_farstar_v1_farstar_proto_rawDesc = "" +
 	"\x15SANDBOX_STATE_RUNNING\x10\x03\x12\x19\n" +
 	"\x15SANDBOX_STATE_STOPPED\x10\x04\x12\x18\n" +
 	"\x14SANDBOX_STATE_FAILED\x10\x05\x12\x19\n" +
-	"\x15SANDBOX_STATE_DELETED\x10\x06*u\n" +
+	"\x15SANDBOX_STATE_DELETED\x10\x06*\x9a\x01\n" +
 	"\x10ConnectionHealth\x12!\n" +
 	"\x1dCONNECTION_HEALTH_UNSPECIFIED\x10\x00\x12\x1d\n" +
 	"\x19CONNECTION_HEALTH_HEALTHY\x10\x01\x12\x1f\n" +
-	"\x1bCONNECTION_HEALTH_UNHEALTHY\x10\x02*w\n" +
+	"\x1bCONNECTION_HEALTH_UNHEALTHY\x10\x02\x12#\n" +
+	"\x1fCONNECTION_HEALTH_NEEDS_SIGN_IN\x10\x03*w\n" +
 	"\fHeaderFormat\x12\x1d\n" +
 	"\x19HEADER_FORMAT_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14HEADER_FORMAT_BEARER\x10\x01\x12\x17\n" +

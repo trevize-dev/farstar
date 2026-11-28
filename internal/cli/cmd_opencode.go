@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -144,7 +145,10 @@ type opencodeExit struct {
 }
 
 type opencodeSession struct {
-	a    *app
+	a *app
+	// t3 is set when "farstar t3" drives this session, so that hints name
+	// that command's flags.
+	t3   bool
 	opts opencodeOptions
 	// repo is the local repository; nil when attaching from a machine that
 	// does not have the session's checkout.
@@ -687,10 +691,14 @@ func (s *opencodeSession) sendRepo(ctx context.Context) error {
 			exit: exitError,
 		}
 	default:
+		hint := "pass --dir with a directory under the sandbox's home (" + s.facts.home + ") and --no-attach; see 'Paths' in docs/opencode.md"
+		if s.t3 {
+			hint = "pass --dir with a directory under the sandbox's home (" + s.facts.home + ")"
+		}
 		return &cliError{
 			code: "permission_denied",
 			msg:  fmt.Sprintf("cannot create %s in sandbox %s: the sandbox user may not write there and has no passwordless sudo", s.dir, sess.id()),
-			hint: "pass --dir with a directory under the sandbox's home (" + s.facts.home + ") and --no-attach; see 'Paths' in docs/opencode.md",
+			hint: hint,
 			exit: exitError,
 		}
 	}
@@ -715,12 +723,16 @@ func (s *opencodeSession) sendRepo(ctx context.Context) error {
 	}()
 	cr := &countingReader{r: pr}
 	err = client.WriteFile(ctx, bundle, cr, 0o600)
-	pr.CloseWithError(err)
-	if bundleErr := <-bundled; bundleErr != nil {
-		return bundleErr
-	}
-	if err != nil {
+	// Unblock the bundle writer if the upload stopped reading early.
+	pr.CloseWithError(io.ErrClosedPipe)
+	bundleErr := <-bundled
+	switch {
+	case err != nil:
+		// When the upload fails the bundle writer only sees a closed pipe:
+		// the upload's error is the one that explains it.
 		return fmt.Errorf("uploading the repository: %w", err)
+	case bundleErr != nil:
+		return bundleErr
 	}
 
 	wip := ""
@@ -828,6 +840,10 @@ func probeServer(ctx context.Context, url, password string) (status int, info op
 // opencode session is running, which keeps an unattended sandbox awake. The
 // password stays the same for the life of the session, so a resumed session
 // is the same server with the same opencode sessions.
+// opencodePasswordPattern is the password ensureServer generates: 24 random
+// bytes in hex.
+var opencodePasswordPattern = regexp.MustCompile(`^[0-9a-f]{48}$`)
+
 func (s *opencodeSession) ensureServer(ctx context.Context, bin, url string) error {
 	sess := s.sess
 	client, err := sess.client(ctx)
@@ -837,6 +853,16 @@ func (s *opencodeSession) ensureServer(ctx context.Context, bin, url string) err
 	passwordFile := path.Join(s.state, "password")
 	if raw, err := client.ReadFile(ctx, passwordFile); err == nil {
 		s.password = strings.TrimSpace(string(raw))
+		// The file is in the sandbox, and the password is printed in a
+		// command line to copy: it must be exactly what this code writes.
+		if s.password != "" && !opencodePasswordPattern.MatchString(s.password) {
+			return &cliError{
+				code: "failed_precondition",
+				msg:  fmt.Sprintf("the opencode password file %s in sandbox %s is not one Farstar wrote", passwordFile, sess.id()),
+				hint: "end the session with 'farstar end', or remove that file in the sandbox, then start again",
+				exit: exitError,
+			}
+		}
 	}
 	if s.password == "" {
 		var raw [24]byte
@@ -1204,7 +1230,7 @@ func printPulled(w io.Writer, res opencodeExit) {
 func (s *opencodeSession) bringBack(ctx context.Context, res *opencodeExit) error {
 	sess, repo := s.sess, s.repo
 	msg := "farstar: uncommitted changes from sandbox " + sess.id()
-	out, err := sess.sandboxScript(ctx, collectScript, nil, s.dir, msg)
+	out, err := sess.sandboxScript(ctx, collectScript, nil, s.dir, msg, repo.name, repo.email)
 	if err != nil {
 		return err
 	}
@@ -1213,6 +1239,11 @@ func (s *opencodeSession) bringBack(ctx context.Context, res *opencodeExit) erro
 	count, _ := strconv.Atoi(kv["count"])
 	if base == "" || head == "" {
 		return errors.New("the sandbox checkout did not report its state")
+	}
+	// What the sandbox prints is untrusted: only full commit IDs go to the
+	// local git.
+	if !validObjectID(base) || !validObjectID(head) {
+		return fmt.Errorf("the sandbox checkout reported commits that are not commit IDs (base %q, head %q)", truncate(base, 80), truncate(head, 80))
 	}
 	if count == 0 || repo.onFarstarBranch(ctx, head) {
 		// Nothing was done, or an earlier run already fetched it.
@@ -1281,22 +1312,9 @@ func (s *session) startForward(ctx context.Context, remotePort, localPort int) (
 	f.wg.Add(1)
 	go func() {
 		defer f.wg.Done()
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			f.wg.Add(1)
-			go func() {
-				defer f.wg.Done()
-				remote, err := s.dialPort(ctx, remotePort)
-				if err != nil {
-					_ = conn.Close()
-					return
-				}
-				pipe(ctx, conn, remote)
-			}()
-		}
+		_ = serveForward(ctx, ln, func(ctx context.Context) (io.ReadWriteCloser, error) {
+			return s.dialPort(ctx, remotePort)
+		}, nil)
 	}()
 	return f, nil
 }

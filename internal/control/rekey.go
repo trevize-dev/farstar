@@ -30,8 +30,10 @@ var sealedColumns = []sealedColumn{
 	{"secrets", "value", "id", `'secret:' || tenant_id || ':' || name`}, // secretBind
 	{"secret_versions", "value", `secret_id || ':' || lpad(version::text, 10, '0')`, // secretBind
 		`(SELECT 'secret:' || s.tenant_id || ':' || s.name FROM secrets s WHERE s.id = secret_versions.secret_id)`},
-	{"sandbox_grants", "ca_key", "sandbox_id", `'grant-ca:' || sandbox_id`}, // grantCABind
-	{"secret_stores", "credentials", "id", `'secret-store:' || id`},         // storeBind
+	{"sandbox_grants", "ca_key", "sandbox_id", `'grant-ca:' || sandbox_id`},                 // grantCABind
+	{"secret_stores", "credentials", "id", `'secret-store:' || id`},                         // storeBind
+	{"connection_oauth", "tokens", "connection_id", `'connection-oauth:' || connection_id`}, // oauthBind
+	{"auth_pending", "verifier", "id", `'auth-pending:' || id`},                             // pendingBind
 }
 
 func (c sealedColumn) name() string { return c.table + "." + c.column }

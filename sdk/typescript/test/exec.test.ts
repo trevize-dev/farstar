@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 
+import { readLines } from "../src/exec.js";
 import { CommandTimeoutError, type ExecEvent, Farstar, FarstarError } from "../src/index.js";
 import { type FakeServer, type Handler, SANDBOX, event, sleep, startServer } from "./helpers.js";
 
@@ -222,5 +223,43 @@ describe("exec cancellation", () => {
       break;
     }
     await expect.poll(() => closed).toBe(true);
+  });
+
+  it("flushes a codepoint cut off at the end of the output before the exit event", async () => {
+    const euro = Buffer.from("€");
+    const sandbox = await sandboxWith(stream([event("stdout", euro.subarray(0, 2)), event("exit", 0)]));
+    const events: ExecEvent[] = [];
+    for await (const ev of sandbox.execStream(["x"])) events.push(ev);
+    const texts = events.flatMap((ev) => (ev.type === "stdout" ? [ev.text] : []));
+    expect(texts.join("")).toBe("\uFFFD");
+    expect(events.at(-1)).toEqual({ type: "exit", exitCode: 0 });
+  });
+
+  it("reports output that is not base64 as a command failure, not a network error", async () => {
+    const sandbox = await sandboxWith(stream(['{"type":"stdout","data":"***"}\n', event("exit", 0)]));
+    await expect(sandbox.exec(["x"])).rejects.toMatchObject({ code: "command_failed" });
+  });
+
+  it("sends a one-second limit for a timeout of zero", async () => {
+    const sandbox = await sandboxWith(stream([event("exit", 0)]));
+    await sandbox.exec(["x"], { timeout: 0 });
+    expect(JSON.parse(server?.requests[0]?.body.toString() ?? "")).toEqual({ cmd: ["x"], timeout_seconds: 1 });
+  });
+
+  it("readLines cancels the body when the consumer stops early", async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("one\ntwo\n"));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    for await (const line of readLines(body)) {
+      expect(line).toBe("one");
+      break;
+    }
+    expect(cancelled).toBe(true);
   });
 });

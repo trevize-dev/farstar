@@ -1,0 +1,59 @@
+{{- /* One NetworkPolicy per enabled mode; see networkPolicy in values.yaml. */ -}}
+{{- if .Values.networkPolicy.enabled }}
+{{- range $component := list "control" "relay" "egress" }}
+{{- $c := index $.Values $component }}
+{{- if $c.enabled }}
+{{- $np := index $.Values.networkPolicy $component | default dict }}
+{{- $ctx := dict "root" $ "component" $component }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "farstar.fullname" $ }}-{{ $component }}
+  labels:
+    {{- include "farstar.labels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "farstar.selectorLabels" $ctx | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - port: http
+          protocol: TCP
+      {{- with $np.from }}
+      from:
+        {{- toYaml . | nindent 8 }}
+        {{- if eq $component "relay" }}
+        # The other relay replicas forward requests here.
+        - podSelector:
+            matchLabels:
+              {{- include "farstar.selectorLabels" $ctx | nindent 14 }}
+        {{- end }}
+      {{- end }}
+  egress:
+    # DNS, in any namespace.
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    {{- if eq $component "relay" }}
+    # The relay only ever connects to its peers.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "farstar.selectorLabels" $ctx | nindent 14 }}
+      ports:
+        - port: http
+          protocol: TCP
+    {{- else if $np.egressTo }}
+    {{- toYaml $np.egressTo | nindent 4 }}
+    {{- else }}
+    # The database, the providers' APIs and, for egress, the hosts sandboxes
+    # reach: anywhere, unless networkPolicy.{{ $component }}.egressTo says otherwise.
+    - {}
+    {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

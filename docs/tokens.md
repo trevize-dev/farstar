@@ -4,7 +4,7 @@ Every credential a sandbox or a client holds is a signed Farstar token (`interna
 
 | Token | Scope | Held by | Lifetime | Renewed |
 |---|---|---|---|---|
-| User token | `exec`, `files`, `ports` | Your client or SDK | 1 hour by default, 24 hours at most | Call `CreateSandboxToken` again |
+| User token | `exec`, `files`, `ports`, `desktop`, `desktop:view` | Your client or SDK | 1 hour by default, 24 hours at most, never past the sandbox's expiry | Call `CreateSandboxToken` again |
 | Agent token | `agent` | The agent process in the sandbox | 24 hours, or until the sandbox expires if that is sooner | Automatically, about every 12 hours |
 | Egress token | `egress` | The sandbox environment (`HTTPS_PROXY`) | The whole life of the sandbox | Never; revoked through the grant |
 
@@ -17,11 +17,11 @@ The control plane therefore replaces it while the sandbox runs:
 1. A reconciler loop (`renewTokens`) picks every `RUNNING` sandbox whose agent token expires within 12 hours. The expiry is stored on the sandbox row (`agent_token_expires_at`), and rows are claimed with `FOR UPDATE SKIP LOCKED`, so any number of control-plane replicas can run the loop.
 2. It signs a new 24-hour agent token and sends it to the agent through the relay: `PUT /v1/sandboxes/{id}/agent/v1/token`. The relay only forwards this request for a caller that itself holds a valid `agent`-scope token for that sandbox. A user token cannot replace the agent's token.
 3. The agent re-authenticates each open tunnel: it opens a stream on the tunnel and sends `POST /v1/reauth` with the new token. The relay verifies the token (signature, expiry, `agent` scope, same sandbox) and moves that tunnel's deadline to the new expiry. Nothing reconnects, so commands, terminals and port forwards in flight are not interrupted.
-4. Only when no relay refused the token does the agent keep it, in memory, for every later reconnect. The agent has no key and cannot verify a token itself; the relay does that for it in step 3.
+4. The agent keeps the token, in memory, for every later reconnect only when at least one relay accepted it and none refused it. The agent has no key and cannot verify a token itself; the relay does that for it in step 3. A refused token gets `403`. When no relay gave an answer either way, the agent keeps its old token and answers `503`; the loop tries again later.
 
 Why re-authenticate instead of reconnecting: a reconnect would end every stream on the tunnel, which means killing running commands and terminals twice a day.
 
-If a tunnel is down at that moment, it simply dials again with the new token. If the relay is an older build without re-authentication, the agent still adopts the token; its tunnels then close at the old expiry and reconnect at once with the new one.
+If a tunnel is down at that moment, it simply dials again with the new token. A tunnel that was being dialed with the old token while the token was replaced is re-authenticated with the new one as soon as it is up. A relay that is an older build without re-authentication never accepts the new token, so the push fails with `503` and the agent is restarted with a fresh token once the old one is close to its expiry (see below).
 
 ### When the agent cannot be reached
 
@@ -37,7 +37,15 @@ A stopped sandbox is not renewed. `StartSandbox` always starts the agent with a 
 
 ### The token stays out of your processes
 
-The agent takes `FARSTAR_TOKEN` out of its own environment at start, so commands and terminals do not inherit it. A replaced token is only ever in the agent's memory.
+The agent token never goes into an environment or onto a command line. Any process of the sandbox user can read another process's initial environment from `/proc`, even after the process changed its own, and the docker driver passes the environment on the `docker exec` command line of the server's machine.
+
+Bootstrap writes the token to a fresh file with mode `0600`, in a directory only the sandbox user can enter: `/tmp/.farstar/run`, or `/dev/shm/.farstar` on Daytona and E2B when `/dev/shm` is writable. It starts the agent with the file's path in `FARSTAR_TOKEN_FILE`. The agent reads the file and deletes it before it does anything else. Token files that an earlier start left behind are deleted at the next start. A replaced token is only ever in the agent's memory.
+
+Agents started by older control planes got the token in `FARSTAR_TOKEN`. The agent still reads it when there is no token file, and removes both variables from its environment, so commands and terminals do not inherit them.
+
+This keeps the token out of reach of processes that only read files and process listings. It is not a wall between the agent and code that runs as the same user: such code can read the agent's memory, or the token file in the moment before the agent deletes it. Running the agent as a user of its own would be the next step.
+
+The egress token stays in the sandbox's environment on purpose, as the password in `HTTPS_PROXY` (see below), and so do the CA paths. They give no access to the relay.
 
 ## Egress token
 
@@ -61,4 +69,11 @@ After a stop and start the sandbox has the same environment the provider created
 
 ## User tokens
 
-`CreateSandbox` returns a one-hour token with the `exec`, `files` and `ports` scopes. Mint more with `CreateSandboxToken`, for example a `ports`-only token for a preview link. They are not renewed in place; ask for a new one. An API key is what proves you may.
+What a scope allows:
+
+- `files` reads, writes and deletes any path the sandbox user can reach. It is not limited to a directory. Because it can overwrite programs and shell profiles that later run, treat a `files` token as worth as much as an `exec` token. The agent refuses to delete `/` and the top-level system directories such as `/etc` and `/usr`, as a guard against mistakes, not as a boundary. Uploads larger than `FARSTAR_AGENT_MAX_UPLOAD_BYTES` (2 GiB by default) get `413`.
+- `exec` runs commands and terminals as the sandbox user.
+- `ports` reaches ports inside the sandbox, and exposes local ports into it.
+- `desktop` controls the desktop; `desktop:view` only watches it.
+
+`CreateSandbox` returns a one-hour token with the `exec`, `files` and `ports` scopes. Mint more with `CreateSandboxToken`, for example a `ports`-only token for a preview link or a `desktop:view` token for a watch-only desktop link. A user token never outlives its sandbox, and an expired or deleted sandbox gets none. They are not renewed in place; ask for a new one. An API key is what proves you may.

@@ -37,6 +37,14 @@ const buildCache =
     : undefined
 
 /**
+ * The version the binaries report (`farstar version`, the agent's
+ * `/v1/info`), from `FARSTAR_VERSION`; "dev" when unset. It is a build
+ * argument, so a new value is a new image and restarts the Machines: set it
+ * per release or per commit, not per run.
+ */
+const VERSION = process.env.FARSTAR_VERSION?.trim() || 'dev'
+
+/**
  * Build the server image and push it to `registry.fly.io/<app>`.
  *
  * Returns the reference Machines should run: the pushed digest when the
@@ -51,6 +59,7 @@ export const serverImage = Effect.fn(function* (id: string, app: Fly.App) {
     build: {
       context: REPO_ROOT,
       platform: MACHINE_PLATFORM,
+      args: { VERSION },
       ...(buildCache === undefined ? {} : { cache: buildCache }),
     },
     // Fly's registry takes any username and an API token as the password.

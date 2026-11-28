@@ -38,8 +38,11 @@ type state struct {
 	mu      sync.Mutex
 	token   string
 	tunnels map[string]*yamux.Session // class -> live tunnel
-	// replacing serializes token replacements.
+	// replacing serializes token replacements, and the re-authentication of
+	// new tunnels with them.
 	replacing sync.Mutex
+	// catchUp tracks addTunnel's re-authentications.
+	catchUp sync.WaitGroup
 }
 
 func newState(tok string, log *slog.Logger) *state {
@@ -52,10 +55,41 @@ func (s *state) currentToken() string {
 	return s.token
 }
 
-func (s *state) addTunnel(class string, sess *yamux.Session) {
+// addTunnel registers a tunnel that was dialed with the token dialed.
+//
+// The token may have been replaced while the tunnel was being dialed. Then
+// the relay holds the tunnel to the old token's expiry, and the replacement
+// did not re-authenticate it because it was not registered yet. So the tunnel
+// is brought up to date here, after any replacement in progress has finished.
+func (s *state) addTunnel(class string, sess *yamux.Session, dialed string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.tunnels[class] = sess
+	s.mu.Unlock()
+	s.catchUp.Add(1)
+	go func() {
+		defer s.catchUp.Done()
+		s.catchUpTunnel(class, sess, dialed)
+	}()
+}
+
+func (s *state) catchUpTunnel(class string, sess *yamux.Session, dialed string) {
+	s.replacing.Lock()
+	defer s.replacing.Unlock()
+	cur := s.currentToken()
+	if cur == dialed || sess.IsClosed() {
+		return
+	}
+	switch reauth(sess, cur) {
+	case reauthAccepted:
+		s.log.Info("re-authenticated a tunnel dialed with the previous token", "class", class)
+	case reauthRejected:
+		// The relay accepted this token when it was adopted; it no longer
+		// does. Reconnect, which fails loudly if it is really refused.
+		s.log.Warn("the relay refused the current token for a new tunnel; reconnecting", "class", class)
+		_ = sess.Close()
+	case reauthUnknown:
+		s.log.Warn("could not re-authenticate a tunnel dialed with the previous token; it ends when that token expires", "class", class)
+	}
 }
 
 func (s *state) removeTunnel(class string, sess *yamux.Session) {
@@ -141,10 +175,15 @@ func reauth(sess *yamux.Session, tok string) reauthResult {
 // errTokenRejected means a relay refused the new token.
 var errTokenRejected = errors.New("the relay rejected the new token")
 
+// errTokenUnverified means no relay confirmed the new token.
+var errTokenUnverified = errors.New("no relay confirmed the new token; try again")
+
 // replace makes tok the agent's token. Every live tunnel is re-authenticated
 // with it first, which both keeps the tunnels open past the old token's
 // expiry and has the relay verify the token: the agent adopts nothing a
-// relay it is connected to refuses.
+// relay it is connected to refuses, and, while it has tunnels, nothing that
+// no relay accepted. The agent's own check of the claims is no proof: it
+// cannot verify the signature.
 func (s *state) replace(tok string) (agentapi.TokenResponse, error) {
 	var out agentapi.TokenResponse
 	next, err := unverifiedClaims(tok)
@@ -163,7 +202,8 @@ func (s *state) replace(tok string) (agentapi.TokenResponse, error) {
 
 	s.replacing.Lock()
 	defer s.replacing.Unlock()
-	for class, sess := range s.liveTunnels() {
+	live := s.liveTunnels()
+	for class, sess := range live {
 		switch reauth(sess, tok) {
 		case reauthAccepted:
 			out.Tunnels++
@@ -172,6 +212,13 @@ func (s *state) replace(tok string) (agentapi.TokenResponse, error) {
 		case reauthUnknown:
 			s.log.Warn("could not re-authenticate tunnel; it will reconnect with the new token when the old one expires", "class", class)
 		}
+	}
+	if len(live) > 0 && out.Tunnels == 0 {
+		// Every answer was lost. Adopting the token anyway could lock the
+		// agent out at its next reconnect, if the token is bad. The caller
+		// retries; the control plane restarts the agent through the
+		// provider when the old token is about to run out.
+		return out, errTokenUnverified
 	}
 	s.mu.Lock()
 	s.token = tok
@@ -197,6 +244,8 @@ func (h *handler) replaceToken(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, errTokenRejected):
 		writeError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, errTokenUnverified):
+		writeError(w, http.StatusServiceUnavailable, err.Error())
 	case err != nil:
 		writeError(w, http.StatusBadRequest, err.Error())
 	default:

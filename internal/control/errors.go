@@ -74,15 +74,43 @@ func codeForKind(kind string) connect.Code {
 }
 
 // providerError turns a driver error into a Connect error. Provider messages
-// are shown as they are: the account is the caller's own.
+// are shown as they are: the account is the caller's own. Any other error (a
+// database error on the way to the provider) is returned unchanged, so that
+// errorInterceptor logs it and the caller sees only an internal error.
 func providerError(err error) error {
+	var ce *connect.Error
+	if errors.As(err, &ce) || !isProviderError(err) {
+		return err
+	}
 	return connect.NewError(codeForKind(string(provider.KindOf(err))), err)
+}
+
+// errInternal is what a caller is shown of a failure inside the control
+// plane, such as a database error, where the error is not returned through
+// errorInterceptor (a probe step, a message built from several errors).
+var errInternal = errors.New("internal error")
+
+// hideInternal logs err and returns errInternal in its place. Driver errors
+// pass through unchanged.
+func (s *Server) hideInternal(what string, err error) error {
+	if err == nil || isProviderError(err) {
+		return err
+	}
+	s.log.Error(what, "error", err)
+	return errInternal
 }
 
 // isUniqueViolation reports whether err is a Postgres unique violation.
 func isUniqueViolation(err error) bool {
 	var pg *pgconn.PgError
 	return errors.As(err, &pg) && pg.Code == "23505"
+}
+
+// isTextEncodingError reports whether Postgres refused a value it cannot
+// store as text or jsonb: a NUL byte (22021) or a \u0000 escape (22P05).
+func isTextEncodingError(err error) bool {
+	var pg *pgconn.PgError
+	return errors.As(err, &pg) && (pg.Code == "22021" || pg.Code == "22P05")
 }
 
 // isForeignKeyViolation reports whether err is a Postgres foreign-key
@@ -110,6 +138,10 @@ func (s *Server) errorInterceptor() connect.UnaryInterceptorFunc {
 				return nil, connect.NewError(connect.CodeCanceled, err)
 			case errors.Is(err, context.DeadlineExceeded):
 				return nil, connect.NewError(connect.CodeDeadlineExceeded, err)
+			}
+			if isTextEncodingError(err) {
+				// A NUL byte in some field that no validator caught.
+				return nil, invalidArgument("a field of the request contains a NUL byte or text Postgres cannot store")
 			}
 			s.log.Error("request failed", "procedure", req.Spec().Procedure, "error", err)
 			return nil, connect.NewError(connect.CodeInternal, errors.New("internal error"))

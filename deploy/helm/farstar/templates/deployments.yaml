@@ -26,18 +26,19 @@ spec:
         {{- with $c.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- if or $c.podAnnotations (not $.Values.secrets.existingSecret) }}
+      {{- $chartSecret := include "farstar.chartSecret" $ctx }}
+      {{- if or $c.podAnnotations $chartSecret }}
       annotations:
-        {{- if not $.Values.secrets.existingSecret }}
-        # Restart the pods when the chart-managed Secret changes.
-        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") $ | sha256sum }}
+        {{- if $chartSecret }}
+        # Restart the pods when this mode's own Secret changes, and only then.
+        checksum/secret: {{ include "farstar.secretData" $ctx | trim | sha256sum }}
         {{- end }}
         {{- with $c.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
       {{- end }}
     spec:
-      serviceAccountName: {{ include "farstar.serviceAccountName" $ }}
+      serviceAccountName: {{ include "farstar.serviceAccountName" $ctx }}
       automountServiceAccountToken: false
       {{- with $.Values.imagePullSecrets }}
       imagePullSecrets:
@@ -99,7 +100,10 @@ spec:
               mountPath: /tmp
       volumes:
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            {{- with $.Values.tmpVolume.sizeLimit }}
+            sizeLimit: {{ . }}
+            {{- end }}
       {{- with $c.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

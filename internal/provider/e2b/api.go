@@ -18,6 +18,9 @@ import (
 const (
 	// apiTimeout bounds one control API call. E2B's own SDKs use 60 seconds.
 	apiTimeout = 60 * time.Second
+	// maxSessions caps the envd sessions the driver remembers. A forgotten
+	// one is fetched again from the control API.
+	maxSessions = 4096
 	// maxAPIBody bounds how much of a control API response is read.
 	maxAPIBody = 16 << 20
 	// listPageLimit is the page size asked of GET /v2/sandboxes.
@@ -177,6 +180,14 @@ func isQuotaMessage(msg string) bool {
 	return false
 }
 
+// withDefaultTimeout bounds ctx by d only when it has no deadline yet.
+func withDefaultTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, d)
+}
+
 // errf builds a driver error.
 func errf(op string, kind provider.Kind, format string, args ...any) *provider.Error {
 	return provider.Errorf(driverName, op, kind, format, args...)
@@ -202,7 +213,9 @@ func statusOf(err error) int {
 // out, when non-nil, receives the decoded 2xx response. Every failure is a
 // *provider.Error; a non-2xx answer wraps a *statusError.
 func (d *Driver) call(ctx context.Context, op, method, path string, query url.Values, body, out any) (http.Header, error) {
-	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
+	// The default bound only applies when the caller set none, so a caller
+	// that allows longer (a large snapshot) is not cut short.
+	ctx, cancel := withDefaultTimeout(ctx, apiTimeout)
 	defer cancel()
 
 	u := d.apiURL + path

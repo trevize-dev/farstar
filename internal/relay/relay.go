@@ -19,7 +19,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
-	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -80,6 +79,28 @@ type Config struct {
 	// long a revoked label keeps working on a relay that was not told.
 	// Zero means 5 seconds.
 	PublicPortTTL time.Duration
+	// PeerKey is the key replicas share to sign the requests they forward
+	// to each other and their discovery probes (see peers.go). Required,
+	// at least MinPeerKeyBytes long, when Peers is set.
+	PeerKey []byte
+	// Tenants, when set, refuses suspended tenants and tenants over their
+	// traffic allowance and counts the bytes each tenant's sandboxes move
+	// (see tenants.go). Nil turns both off.
+	Tenants TenantPolicy
+	// TenantCheckEvery is how often the tenants of the tunnels this relay
+	// holds are checked again. Zero means 5 seconds.
+	TenantCheckEvery time.Duration
+}
+
+// Validate reports why the configuration cannot be used, or nil.
+func (c Config) Validate() error {
+	if len(c.PublicKey) != ed25519.PublicKeySize {
+		return errors.New("relay: Config.PublicKey must be an Ed25519 public key")
+	}
+	if c.Peers != nil && len(c.PeerKey) < MinPeerKeyBytes {
+		return fmt.Errorf("relay: Config.PeerKey of at least %d bytes is required with Peers", MinPeerKeyBytes)
+	}
+	return nil
 }
 
 // Relay is an http.Handler serving agents, clients and previews.
@@ -93,14 +114,17 @@ type Relay struct {
 	previewProxy *httputil.ReverseProxy
 	publicProxy  *httputil.ReverseProxy
 	public       publicState
+	tenants      tenantState
 
-	peerMu        sync.Mutex
-	peerCache     map[string]peerEntry // sandbox -> replica holding its tunnel
+	peers         *peerCache // sandbox and class -> replica holding the tunnel
 	peerTransport *http.Transport
 }
 
-// New returns a Relay.
+// New returns a Relay. It panics when cfg is invalid (see Config.Validate).
 func New(cfg Config) *Relay {
+	if err := cfg.Validate(); err != nil {
+		panic(err)
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -111,16 +135,16 @@ func New(cfg Config) *Relay {
 	r := &Relay{
 		cfg:           cfg,
 		sessions:      map[string]map[string]*yamux.Session{},
-		peerCache:     map[string]peerEntry{},
+		peers:         newPeerCache(),
 		peerTransport: &http.Transport{MaxIdleConnsPerHost: 32, IdleConnTimeout: 60 * time.Second},
 	}
 
 	onError := func(w http.ResponseWriter, _ *http.Request, err error) {
-		code := http.StatusBadGateway
 		if errors.Is(err, errNotConnected) {
-			code = http.StatusServiceUnavailable
+			writeMiss(w, err.Error())
+			return
 		}
-		writeError(w, code, err.Error())
+		writeError(w, http.StatusBadGateway, err.Error())
 	}
 
 	// Requests to the agent's own HTTP API, one tunnel stream per connection.
@@ -131,12 +155,12 @@ func New(cfg Config) *Relay {
 			pr.Out.URL.Host = t.sandbox + "." + t.class + ".agent"
 			pr.Out.URL.Path = t.path
 			pr.Out.URL.RawPath = ""
-			q := pr.Out.URL.Query()
-			q.Del("token")
-			pr.Out.URL.RawQuery = q.Encode()
+			// From the incoming query: ReverseProxy re-encodes one with ";".
+			pr.Out.URL.RawQuery = dropQueryParam(pr.In.URL.RawQuery, "token")
 			pr.Out.Host = "agent"
 			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Del("Cookie")
+			pr.Out.Header.Del(hopHeader)
 			// Only the relay says what a caller may do with the desktop.
 			pr.Out.Header.Del(agentapi.HeaderDesktopAccess)
 			if t.desktop != "" {
@@ -154,13 +178,23 @@ func New(cfg Config) *Relay {
 				if err != nil {
 					return nil, err
 				}
-				return sess.Open()
+				st, err := sess.Open()
+				if err != nil {
+					return nil, err
+				}
+				return r.counted(parts[0], st, false), nil
 			},
 			MaxIdleConnsPerHost: 8,
 			IdleConnTimeout:     30 * time.Second,
 		},
 		FlushInterval: -1,
 		ErrorHandler:  onError,
+		ModifyResponse: func(resp *http.Response) error {
+			// The agent is inside the sandbox: it may not set the relay's
+			// cookies or cookies for a wider domain.
+			filterSetCookie(resp.Header, resp.Request.Context().Value(targetKey{}).(target).host)
+			return nil
+		},
 	}
 
 	// Requests to a port inside the sandbox, carried over a raw TCP stream.
@@ -169,14 +203,14 @@ func New(cfg Config) *Relay {
 			t := pr.In.Context().Value(targetKey{}).(target)
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = "p" + strconv.Itoa(t.port) + "." + t.sandbox + ".port"
-			q := pr.Out.URL.Query()
-			q.Del(previewTokenParam)
-			pr.Out.URL.RawQuery = q.Encode()
+			// From the incoming query: ReverseProxy re-encodes one with ";".
+			pr.Out.URL.RawQuery = dropQueryParam(pr.In.URL.RawQuery, previewTokenParam)
 			// Keep the public hostname: dev servers build absolute URLs
 			// and check the Host header against it.
 			pr.Out.Host = pr.In.Host
 			pr.SetXForwarded()
-			stripCookie(pr.Out, previewCookie)
+			stripFarstarCookies(pr.Out.Header)
+			pr.Out.Header.Del(hopHeader)
 		},
 		Transport: &http.Transport{
 			DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
@@ -196,10 +230,16 @@ func New(cfg Config) *Relay {
 		},
 		FlushInterval: -1,
 		ErrorHandler:  onError,
+		ModifyResponse: func(resp *http.Response) error {
+			filterSetCookie(resp.Header, resp.Request.Context().Value(targetKey{}).(target).host)
+			return nil
+		},
 	}
 	r.publicProxy = r.newPublicProxy()
 	r.public.cache = map[string]publicEntry{}
 	r.public.active = map[string]map[*publicConn]struct{}{}
+	r.tenants.of = map[string]string{}
+	r.tenants.meters = map[string]*tenantMeter{}
 	return r
 }
 
@@ -212,6 +252,9 @@ type target struct {
 	port    int
 	// desktop is the caller's access to the desktop, for desktop paths.
 	desktop string
+	// host is the host the browser addressed, which cookies a response
+	// sets may be scoped to.
+	host string
 }
 
 var errNotConnected = errors.New("sandbox agent is not connected to this relay")
@@ -268,10 +311,13 @@ func (r *Relay) upgrade(sandbox, pathAndQuery string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	st, err := sess.Open()
+	raw, err := sess.Open()
 	if err != nil {
 		return nil, err
 	}
+	// Port streams carry the bulk of a tenant's traffic and live long:
+	// they are cut once the tenant is over its allowance.
+	st := r.counted(sandbox, raw, true)
 	req, _ := http.NewRequest(http.MethodGet, "http://agent"+pathAndQuery, nil)
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", agentapi.UpgradeTCP)
@@ -313,6 +359,14 @@ type bufferedConn struct {
 
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
+// CloseWrite ends sending on the stream and keeps it readable.
+func (c *bufferedConn) CloseWrite() error {
+	if tunnel.CloseWrite(c.Conn) {
+		return nil
+	}
+	return errors.New("relay: the stream cannot be half-closed")
+}
+
 // ServeHTTP routes agent connections, sandbox API calls and previews.
 func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	host := strings.ToLower(req.Host)
@@ -334,8 +388,8 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
 	case p == "/agent/connect":
 		r.serveAgentConnect(w, req)
-	case strings.HasPrefix(p, publicStatusPrefix):
-		r.servePublicStatus(w, req, strings.TrimPrefix(p, publicStatusPrefix))
+	case strings.HasPrefix(p, peerStatusPrefix):
+		r.servePeerStatus(w, req, strings.TrimPrefix(p, peerStatusPrefix))
 	case strings.HasPrefix(p, "/v1/sandboxes/"):
 		r.serveSandbox(w, req, strings.TrimPrefix(p, "/v1/sandboxes/"))
 	default:
@@ -358,11 +412,17 @@ func (r *Relay) serveAgentConnect(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusBadRequest, "class must be control or data")
 		return
 	}
+	if rf := r.checkTenant(req.Context(), claims.Sandbox, claims.Tenant); rf != nil && rf.Blocked {
+		r.cfg.Logger.Info("agent of a refused tenant turned away", "sandbox", claims.Sandbox)
+		writeError(w, http.StatusForbidden, rf.Reason)
+		return
+	}
 	sess, err := tunnel.Accept(w, req)
 	if err != nil {
 		r.cfg.Logger.Warn("agent tunnel upgrade failed", "sandbox", claims.Sandbox, "error", err)
 		return
 	}
+	r.setTenant(claims.Sandbox, claims.Tenant)
 	r.register(claims.Sandbox, class, sess)
 	r.cfg.Logger.Info("agent connected", "sandbox", claims.Sandbox, "class", class)
 
@@ -488,16 +548,21 @@ func (r *Relay) serveReauth(sess *yamux.Session, st net.Conn, sandbox, class str
 
 func (r *Relay) register(sandbox, class string, sess *yamux.Session) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	classes := r.sessions[sandbox]
 	if classes == nil {
 		classes = map[string]*yamux.Session{}
 		r.sessions[sandbox] = classes
 	}
-	if old := classes[class]; old != nil {
-		_ = old.Close() // a reconnect replaces the stale tunnel
-	}
+	old := classes[class]
 	classes[class] = sess
+	r.mu.Unlock()
+	if old != nil {
+		// A reconnect replaces the stale tunnel. Closing it can block on its
+		// connection, so never under r.mu. Logged because a replacement
+		// nobody expected can mean a stolen agent token.
+		r.cfg.Logger.Warn("agent tunnel replaced", "sandbox", sandbox, "class", class)
+		_ = old.Close()
+	}
 }
 
 func (r *Relay) unregister(sandbox, class string, sess *yamux.Session) {
@@ -509,6 +574,7 @@ func (r *Relay) unregister(sandbox, class string, sess *yamux.Session) {
 	}
 	if len(classes) == 0 {
 		delete(r.sessions, sandbox)
+		r.dropTenant(sandbox)
 	}
 }
 
@@ -566,17 +632,18 @@ func desktopAccess(claims token.Claims, method, path string) string {
 // answered with a redirect, and reports whether it did. A link carrying the
 // token sets a cookie and redirects, so the token does not stay in the
 // address bar or leak through Referer headers; the cookie is scoped to this
-// sandbox's desktop. And the stream's root needs its trailing slash, because
-// the streamer's page loads its scripts and its socket by relative URL.
+// sandbox's desktop stream. And the stream's root needs its trailing slash,
+// because the streamer's page loads its scripts and its socket by relative
+// URL.
 func (r *Relay) serveDesktopLink(w http.ResponseWriter, req *http.Request, id, sub string) bool {
-	if req.Method != http.MethodGet || strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
+	if req.Method != http.MethodGet || isWebSocket(req) {
 		return false
 	}
-	q := req.URL.Query()
-	qt := q.Get("token")
+	qt := req.URL.Query().Get("token")
 	if qt == "" && sub != desktopStream {
 		return false
 	}
+	raw := req.URL.RawQuery
 	if qt != "" {
 		claims, err := r.verify(qt)
 		if err != nil || !ValidSandboxID(id) || claims.Sandbox != id || desktopAccess(claims, http.MethodGet, "/v1/desktop/stream/") == "" {
@@ -584,51 +651,59 @@ func (r *Relay) serveDesktopLink(w http.ResponseWriter, req *http.Request, id, s
 			return true
 		}
 		http.SetCookie(w, &http.Cookie{
-			Name:     desktopCookie,
+			Name:     desktopCookieName(req, id),
 			Value:    qt,
-			Path:     "/v1/sandboxes/" + id + "/agent/v1/desktop/",
+			Path:     desktopCookiePath(req, id),
 			Expires:  time.Unix(claims.Expires, 0),
 			HttpOnly: true,
-			Secure:   req.TLS != nil || strings.EqualFold(req.Header.Get("X-Forwarded-Proto"), "https"),
+			Secure:   secureRequest(req),
 			SameSite: http.SameSiteLaxMode,
 		})
-		q.Del("token")
+		raw = dropQueryParam(raw, "token")
 	}
-	u := url.URL{Path: req.URL.Path, RawQuery: q.Encode()}
+	target := req.URL.EscapedPath()
 	if sub == desktopStream {
-		u.Path += "/"
+		target += "/"
 	}
-	http.Redirect(w, req, u.RequestURI(), http.StatusFound)
+	if raw != "" {
+		target += "?" + raw
+	}
+	http.Redirect(w, req, target, http.StatusFound)
 	return true
 }
 
-// sameOrigin reports whether a browser request comes from a page served
-// under the request's own host. Requests without an Origin header are not
-// cross-origin browser requests.
-func sameOrigin(req *http.Request) bool {
-	origin := req.Header.Get("Origin")
-	if origin == "" {
-		return true
-	}
-	u, err := url.Parse(origin)
-	return err == nil && strings.EqualFold(u.Host, req.Host)
+// queryTokenAllowed reports whether a request may carry its token as the
+// "token" query parameter: only WebSockets a browser opens, which cannot
+// carry an Authorization header, to a terminal or the desktop stream.
+func queryTokenAllowed(req *http.Request, agentPath string) bool {
+	return isWebSocket(req) && (agentPath == "/v1/pty" || strings.HasPrefix(agentPath, "/v1/desktop/stream/"))
 }
 
 func (r *Relay) serveSandbox(w http.ResponseWriter, req *http.Request, rest string) {
+	// Scopes are decided by path prefix: refuse paths a later hop would
+	// resolve differently.
+	if hasDotSegment(req.URL.Path) {
+		writeError(w, http.StatusBadRequest, "the path has a . or .. segment")
+		return
+	}
 	id, sub, _ := strings.Cut(rest, "/")
 	stream := sub == desktopStream || strings.HasPrefix(sub, desktopStream+"/")
 	if stream && r.serveDesktopLink(w, req, id, sub) {
 		return
 	}
+	hop, ok := r.checkHop(req, id)
+	if !ok {
+		writeError(w, http.StatusForbidden, "the relay hop header is not valid")
+		return
+	}
+	agentPath, isAgent := strings.CutPrefix(sub, "agent")
 	tok := bearer(req)
-	if tok == "" {
-		// Browsers cannot set headers on a WebSocket, so terminals may
-		// pass the token as a query parameter.
+	if tok == "" && isAgent && queryTokenAllowed(req, agentPath) {
 		tok = req.URL.Query().Get("token")
 	}
 	fromCookie := false
 	if tok == "" && stream {
-		if c, err := req.Cookie(desktopCookie); err == nil {
+		if c, err := req.Cookie(desktopCookieName(req, id)); err == nil {
 			tok, fromCookie = c.Value, true
 		}
 	}
@@ -644,46 +719,64 @@ func (r *Relay) serveSandbox(w http.ResponseWriter, req *http.Request, rest stri
 	// A browser attaches the cookie by itself, also to a WebSocket opened
 	// by a page on a sibling host such as a sandbox preview. Only the
 	// stream's own page may use it.
-	if fromCookie && !sameOrigin(req) {
+	if fromCookie && !cookieRequestAllowed(req) {
 		writeError(w, http.StatusForbidden, "the desktop cookie cannot be used from another origin")
 		return
 	}
-	if peer := r.peerFor(req, id, tok); peer != "" {
-		r.forwardToPeer(w, req, id, peer)
-		return
-	}
-	if sub == "reverse" && req.Method == http.MethodGet {
+
+	// Route and authorize the request completely before it is forwarded
+	// anywhere: a peer is only asked about requests this relay would serve.
+	var serve func()
+	class := ""
+	// What the control plane needs to manage a sandbox keeps working when
+	// its tenant is over a traffic allowance.
+	exempt := false
+	switch {
+	case sub == "reverse" && req.Method == http.MethodGet:
 		if !claims.Has(token.ScopePorts) {
 			writeError(w, http.StatusForbidden, "token lacks the "+token.ScopePorts+" scope")
 			return
 		}
-		r.serveReverse(w, req, id)
-		return
-	}
-	if sub == "status" && req.Method == http.MethodGet {
-		writeJSON(w, http.StatusOK, r.Status(id))
-		return
-	}
-	agentPath, isAgent := strings.CutPrefix(sub, "agent")
-	scope, class, known := scopeFor(agentPath)
-	if !isAgent || !known {
-		writeError(w, http.StatusNotFound, "not found")
-		return
-	}
-	access := ""
-	if scope == token.ScopeDesktop {
-		if access = desktopAccess(claims, req.Method, agentPath); access == "" {
-			writeError(w, http.StatusForbidden, "token lacks the "+token.ScopeDesktop+" scope")
+		class = classData
+		serve = func() { r.serveReverse(w, req, id) }
+	case sub == "status" && req.Method == http.MethodGet:
+		exempt = true
+		serve = func() { writeJSON(w, http.StatusOK, r.Status(id)) }
+	default:
+		scope, c, known := scopeFor(agentPath)
+		if !isAgent || !known {
+			writeError(w, http.StatusNotFound, "not found")
 			return
 		}
-		scope = "" // checked just now
+		access := ""
+		if scope == token.ScopeDesktop {
+			if access = desktopAccess(claims, req.Method, agentPath); access == "" {
+				writeError(w, http.StatusForbidden, "token lacks the "+token.ScopeDesktop+" scope")
+				return
+			}
+			scope = "" // checked just now
+		}
+		if scope != "" && !claims.Has(scope) {
+			writeError(w, http.StatusForbidden, "token lacks the "+scope+" scope")
+			return
+		}
+		class = c
+		exempt = agentPath == "/v1/info" || agentPath == "/v1/activity" || agentPath == "/v1/token"
+		serve = func() {
+			ctx := context.WithValue(req.Context(), targetKey{}, target{sandbox: id, class: c, path: agentPath, desktop: access, host: req.Host})
+			r.agentProxy.ServeHTTP(w, req.WithContext(ctx))
+		}
 	}
-	if scope != "" && !claims.Has(scope) {
-		writeError(w, http.StatusForbidden, "token lacks the "+scope+" scope")
+	if r.refuseTenant(w, req, id, claims.Tenant, exempt, false) {
 		return
 	}
-	ctx := context.WithValue(req.Context(), targetKey{}, target{sandbox: id, class: class, path: agentPath, desktop: access})
-	r.agentProxy.ServeHTTP(w, req.WithContext(ctx))
+	if !hop {
+		if peer := r.peerFor(id, class); peer != "" {
+			r.forwardToPeer(w, req, id, peer)
+			return
+		}
+	}
+	serve()
 }
 
 func (r *Relay) servePreview(w http.ResponseWriter, req *http.Request, label string) {
@@ -703,32 +796,34 @@ func (r *Relay) servePreview(w http.ResponseWriter, req *http.Request, label str
 			return
 		}
 		http.SetCookie(w, &http.Cookie{
-			Name:     previewCookie,
+			Name:     previewCookieName(req),
 			Value:    qt,
 			Path:     "/",
 			Expires:  time.Unix(claims.Expires, 0),
 			HttpOnly: true,
-			Secure:   req.TLS != nil || strings.EqualFold(req.Header.Get("X-Forwarded-Proto"), "https"),
+			Secure:   secureRequest(req),
 			SameSite: http.SameSiteLaxMode,
 		})
-		u := *req.URL
-		q := u.Query()
-		q.Del(previewTokenParam)
-		u.RawQuery = q.Encode()
 		// Redirect to a path on this host only: "//host" and "/\\host" would
 		// send the browser elsewhere.
-		target := "/" + strings.TrimLeft(u.EscapedPath(), "/\\")
-		if u.RawQuery != "" {
-			target += "?" + u.RawQuery
+		target := "/" + strings.TrimLeft(req.URL.EscapedPath(), "/\\")
+		if q := dropQueryParam(req.URL.RawQuery, previewTokenParam); q != "" {
+			target += "?" + q
 		}
 		http.Redirect(w, req, target, http.StatusFound)
 		return
 	}
 
+	hop, ok := r.checkHop(req, id)
+	if !ok {
+		writeError(w, http.StatusForbidden, "the relay hop header is not valid")
+		return
+	}
 	tok := bearer(req)
+	fromCookie := false
 	if tok == "" {
-		if c, err := req.Cookie(previewCookie); err == nil {
-			tok = c.Value
+		if c, err := req.Cookie(previewCookieName(req)); err == nil {
+			tok, fromCookie = c.Value, true
 		}
 	}
 	claims, err := r.verify(tok)
@@ -740,11 +835,25 @@ func (r *Relay) servePreview(w http.ResponseWriter, req *http.Request, label str
 		writeError(w, http.StatusForbidden, "token is not valid for this preview")
 		return
 	}
-	if peer := r.peerFor(req, id, tok); peer != "" {
-		r.forwardToPeer(w, req, id, peer)
+	// Other preview hosts are the same site and their pages can make the
+	// browser send the cookie here (cross-site request forgery, WebSocket
+	// hijacking): a cookie is only good for requests from this host, or
+	// from another port of the same sandbox, which is the same app (a
+	// frontend on one port calling its API on another).
+	if fromCookie && !cookieRequestAllowed(req) && !sameSandboxOrigin(req, id) {
+		writeError(w, http.StatusForbidden, "the preview cookie cannot be used from another origin")
 		return
 	}
-	ctx := context.WithValue(req.Context(), targetKey{}, target{sandbox: id, port: port})
+	if r.refuseTenant(w, req, id, claims.Tenant, false, false) {
+		return
+	}
+	if !hop {
+		if peer := r.peerFor(id, classData); peer != "" {
+			r.forwardToPeer(w, req, id, peer)
+			return
+		}
+	}
+	ctx := context.WithValue(req.Context(), targetKey{}, target{sandbox: id, port: port, host: req.Host})
 	r.previewProxy.ServeHTTP(w, req.WithContext(ctx))
 }
 
@@ -756,15 +865,11 @@ func bearer(req *http.Request) string {
 	return ""
 }
 
-// stripCookie removes one cookie from an outgoing request and keeps the rest.
-func stripCookie(req *http.Request, name string) {
-	cookies := req.Cookies()
-	req.Header.Del("Cookie")
-	for _, c := range cookies {
-		if c.Name != name {
-			req.AddCookie(c)
-		}
-	}
+// writeMiss answers that the sandbox's agent is not connected here, marked
+// so a replica that forwarded the request looks for the tunnel again.
+func writeMiss(w http.ResponseWriter, msg string) {
+	w.Header().Set(MissHeader, "1")
+	writeError(w, http.StatusServiceUnavailable, msg)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

@@ -125,10 +125,29 @@ func (s *session) probeSandbox(ctx context.Context) (sandboxFacts, error) {
 	}
 	kv := keyValueLines(out)
 	f := sandboxFacts{home: kv["home"], dataDir: kv["data"], os: kv["os"], arch: kv["arch"], musl: kv["libc"] == "musl"}
-	if !strings.HasPrefix(f.home, "/") {
-		return sandboxFacts{}, failf("failed_precondition", "sandbox %s reports no home directory", s.id())
+	if !cleanAbsPath(f.home) {
+		return sandboxFacts{}, failf("failed_precondition", "sandbox %s reports no usable home directory", s.id())
+	}
+	// The data directory decides where credentials are uploaded; it comes
+	// from the sandbox, so only a plain absolute path is used.
+	if !cleanAbsPath(f.dataDir) {
+		return sandboxFacts{}, failf("failed_precondition", "sandbox %s reports an unusable data directory %q", s.id(), truncate(f.dataDir, 80))
 	}
 	return f, nil
+}
+
+// cleanAbsPath reports whether p is an absolute, clean path (no "..", no
+// "." or doubled slashes) without control characters.
+func cleanAbsPath(p string) bool {
+	if !strings.HasPrefix(p, "/") || path.Clean(p) != p {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // ensureToolsScript makes sure git is present, and installs curl, tar and CA
@@ -210,7 +229,10 @@ echo "state=foreign"
 `
 
 // collectScript commits whatever is uncommitted in the sandbox checkout and
-// reports what there is to bring back. $1 directory, $2 commit message.
+// reports what there is to bring back. $1 directory, $2 commit message, $3
+// and $4 the committer identity to use when the checkout has none (one that
+// farstar did not create). Commit signing is turned off for this commit:
+// the sandbox has no signing key, and a configured gpgsign would fail it.
 //
 // The uploaded uncommitted changes alone are not new work: when nothing was
 // committed and the working tree is exactly what was uploaded, nothing is
@@ -228,7 +250,10 @@ if [ "$tree" != "$(git rev-parse 'HEAD^{tree}')" ]; then
   if [ "$head" = "$base" ] && [ "$tree" = "$wiptree" ]; then
     git reset -q
   else
-    git commit -q --no-verify -m "$2"
+    if ! git var GIT_AUTHOR_IDENT >/dev/null 2>&1 || ! git var GIT_COMMITTER_IDENT >/dev/null 2>&1; then
+      export GIT_AUTHOR_NAME="$3" GIT_AUTHOR_EMAIL="$4" GIT_COMMITTER_NAME="$3" GIT_COMMITTER_EMAIL="$4"
+    fi
+    git -c commit.gpgsign=false commit -q --no-verify -m "$2"
     committed=1
     head=$(git rev-parse HEAD)
   fi

@@ -32,6 +32,10 @@ const CAOrganization = "Farstar egress grant CA"
 // name constraints.
 var ErrNotPermitted = errors.New("egress: host is outside the grant CA's name constraints")
 
+// ErrCAExpired is returned by Authority.Leaf when the CA is not valid now:
+// a leaf it signed would not verify.
+var ErrCAExpired = errors.New("egress: the grant CA is not currently valid")
+
 // Authority is one grant's certificate authority. The proxy uses it to sign
 // the leaf certificates it presents to the sandbox when it terminates TLS;
 // the sandbox trusts the CA certificate (and nothing else of the proxy).
@@ -252,18 +256,36 @@ func domainMatches(constraint, host string) bool {
 // CA's constraints do not cover.
 func (a *Authority) Leaf(host string) (*tls.Certificate, error) {
 	host = normalizeHost(host)
-	if !a.Permits(host) {
+	// Only concrete names: never a wildcard leaf.
+	if !validHostName(host) || !a.Permits(host) {
 		return nil, ErrNotPermitted
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
-	if c, ok := a.leaves[host]; ok && now.Add(leafRenewal).Before(c.Leaf.NotAfter) {
-		return c, nil
+	if now.Before(a.cert.NotBefore) || !now.Before(a.cert.NotAfter) {
+		return nil, ErrCAExpired
+	}
+	if c, ok := a.leaves[host]; ok && now.Before(c.Leaf.NotAfter) {
+		// Renew a day early, unless the leaf already ends with the CA: a
+		// new one could not last longer.
+		if now.Add(leafRenewal).Before(c.Leaf.NotAfter) || !c.Leaf.NotAfter.Before(a.cert.NotAfter) {
+			return c, nil
+		}
 	}
 	notAfter := now.Add(leafValidity)
 	if notAfter.After(a.cert.NotAfter) {
 		notAfter = a.cert.NotAfter
+	}
+	notBefore := now.Add(-time.Hour)
+	if notBefore.Before(a.cert.NotBefore) {
+		notBefore = a.cert.NotBefore
+	}
+	// RFC 5280 limits the common name to 64 characters; clients use the
+	// SAN anyway.
+	var subject pkix.Name
+	if len(host) <= 64 {
+		subject.CommonName = host
 	}
 	serial, err := randomSerial()
 	if err != nil {
@@ -271,9 +293,9 @@ func (a *Authority) Leaf(host string) (*tls.Certificate, error) {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: host},
+		Subject:      subject,
 		DNSNames:     []string{host},
-		NotBefore:    now.Add(-time.Hour),
+		NotBefore:    notBefore,
 		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},

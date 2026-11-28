@@ -44,7 +44,17 @@ const (
 	maxPageSize      = 200
 	maxSandboxImage  = 512
 	maxLifetimeYears = 10
+	// maxCreateConnections and maxCreateSecrets bound the lists of one
+	// CreateSandbox call: each entry costs a database read.
+	maxCreateConnections = 32
+	maxCreateSecrets     = 64
+	maxRefLength         = 255
+	maxShortText         = 128
 )
+
+// hasNUL reports whether s holds a NUL byte, which Postgres text and jsonb
+// cannot store.
+func hasNUL(s string) bool { return strings.IndexByte(s, 0) >= 0 }
 
 var stateProto = map[string]farstarv1.SandboxState{
 	statePending:      farstarv1.SandboxState_SANDBOX_STATE_PENDING,
@@ -146,8 +156,8 @@ func validateLabels(labels map[string]string) error {
 		return invalidArgument("at most %d labels are allowed", maxLabels)
 	}
 	for k, v := range labels {
-		if k == "" || len(k) > maxLabelKey || len(v) > maxLabelValue {
-			return invalidArgument("label %q: keys are 1-%d and values 0-%d characters", k, maxLabelKey, maxLabelValue)
+		if k == "" || len(k) > maxLabelKey || len(v) > maxLabelValue || hasNUL(k) || hasNUL(v) {
+			return invalidArgument("label %q: keys are 1-%d and values 0-%d characters, without NUL", k, maxLabelKey, maxLabelValue)
 		}
 		if k == labelSandboxID || k == labelTenantID {
 			return invalidArgument("label %q is reserved", k)
@@ -203,8 +213,32 @@ func validateHosts(field string, raw []string) ([]string, error) {
 func validateCreate(m *farstarv1.CreateSandboxRequest) (createInput, error) {
 	var in createInput
 	var err error
-	if len(m.GetImage()) > maxSandboxImage {
-		return in, invalidArgument("image is too long")
+	if len(m.GetImage()) > maxSandboxImage || hasNUL(m.GetImage()) {
+		return in, invalidArgument("image is too long or contains NUL")
+	}
+	for field, v := range map[string]string{
+		"region": m.GetRegion(), "resources.gpu": m.GetResources().GetGpu(),
+		"snapshot_id": m.GetSnapshotId(), "pool": m.GetPool(),
+	} {
+		if len(v) > maxShortText || hasNUL(v) {
+			return in, invalidArgument("%s is too long or contains NUL", field)
+		}
+	}
+	if len(m.GetConnections()) > maxCreateConnections {
+		return in, invalidArgument("at most %d connections may be named", maxCreateConnections)
+	}
+	for _, c := range m.GetConnections() {
+		if c == "" || len(c) > maxRefLength || hasNUL(c) {
+			return in, invalidArgument("connection %q is not a connection ID or name", c)
+		}
+	}
+	if len(m.GetSecrets()) > maxCreateSecrets {
+		return in, invalidArgument("at most %d secrets may be named", maxCreateSecrets)
+	}
+	for _, name := range m.GetSecrets() {
+		if name == "" || len(name) > maxRefLength || hasNUL(name) {
+			return in, invalidArgument("secret %q is not a secret name", name)
+		}
 	}
 	if in.lifetime, err = validateDuration("lifetime", m.GetLifetime()); err != nil {
 		return in, err
@@ -225,8 +259,8 @@ func validateCreate(m *farstarv1.CreateSandboxRequest) (createInput, error) {
 		return in, err
 	}
 	if k := m.GetIdempotencyKey(); k != "" {
-		if len(k) > maxIdempotency {
-			return in, invalidArgument("idempotency_key is longer than %d characters", maxIdempotency)
+		if len(k) > maxIdempotency || hasNUL(k) {
+			return in, invalidArgument("idempotency_key is longer than %d characters or contains NUL", maxIdempotency)
 		}
 		in.key = &k
 	}
@@ -300,6 +334,12 @@ func (a sandboxAPI) CreateSandbox(ctx context.Context, req *connect.Request[fars
 
 	switch {
 	case m.GetPool() != "":
+		// A claim does not add a running sandbox, but it is a new one for
+		// the tenant. Checked here, before the pool is looked at; the
+		// pool-shaped create below is checked again with the others.
+		if err := s.checkLimit(ctx, s.store.db, tenant, LimitSandboxesPerHour); err != nil {
+			return nil, err
+		}
 		pool, err := s.store.pool(ctx, tenant, m.GetPool())
 		if errors.Is(err, errNotFound) {
 			return nil, notFound("pool %q not found", m.GetPool())
@@ -368,7 +408,7 @@ func (a sandboxAPI) CreateSandbox(ctx context.Context, req *connect.Request[fars
 		}
 	}
 
-	row, inserted, err := s.store.insertSandbox(ctx, sb, grant)
+	row, inserted, err := s.store.insertSandbox(ctx, sb, grant, s.sandboxCheck(true))
 	if err != nil {
 		return nil, err
 	}
@@ -481,40 +521,59 @@ func (s *Server) prepareGrant(ctx context.Context, sb *sandboxRow, plan *createP
 // claimFromPool hands out a ready sandbox of the pool, or returns nil when
 // none is ready. A pooled sandbox whose agent has gone away is failed and the
 // next one is tried.
+//
+// The sandbox is checked while it is only reserved: it is still unassigned,
+// so no other claim takes it and the tenant does not see it, and it does not
+// carry the caller's idempotency key yet, so a retry cannot be handed a
+// sandbox that is about to fail. A broken one is failed and its delete queued
+// in one transaction.
 func (s *Server) claimFromPool(ctx context.Context, pool *poolRow, in createInput, labels map[string]string) (*sandboxRow, error) {
 	for {
-		sb, err := s.store.claimPooled(ctx, pool.TenantID, pool.ID, in.key, labels, in.lifetime)
-		switch {
-		case errors.Is(err, errNotFound):
+		sb, err := s.store.reservePooled(ctx, pool.TenantID, pool.ID)
+		if errors.Is(err, errNotFound) {
 			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		connected, err := s.agentConnected(ctx, sb.TenantID, sb.ID)
+		if err == nil && !connected {
+			s.log.Warn("pooled sandbox lost its agent; trying the next one", "sandbox", sb.ID, "pool", pool.Name)
+			if _, _, err := s.store.failSandbox(ctx, sb.TenantID, sb.ID, "the agent disconnected while the sandbox was in the pool", kindLost, false, s.tune.cleanupGrace); err != nil {
+				return nil, err
+			}
+			id := sb.ID
+			s.spawn(func(ctx context.Context) { _ = s.cleanupSandbox(ctx, pool.TenantID, id) })
+			s.wake()
+			continue
+		}
+		// When the relay cannot be asked, trust the sandbox: the reconciler
+		// checks it against the provider.
+		claimed, err := s.store.claimReserved(ctx, sb.TenantID, sb.ID, in.key, labels, in.lifetime)
+		switch {
+		case err == nil:
+			s.wake()
+			return &claimed, nil
+		case errors.Is(err, errNotFound):
+			// Retired or failed while it was being checked: try the next.
+			continue
 		case isUniqueViolation(err) && in.key != nil:
-			// A concurrent call with the same key got there first.
+			// A concurrent call with the same key got there first. Put this
+			// sandbox back and answer with theirs.
+			if rerr := s.store.releaseReserved(context.WithoutCancel(ctx), sb.TenantID, sb.ID); rerr != nil {
+				s.log.Warn("could not release a reserved pool sandbox; its reservation lapses on its own", "sandbox", sb.ID, "error", rerr)
+			}
 			existing, err := s.store.sandboxByKey(ctx, pool.TenantID, *in.key)
+			if errors.Is(err, errNotFound) {
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}
 			return &existing, nil
-		case err != nil:
+		default:
 			return nil, err
 		}
-		s.wake()
-		connected, err := s.agentConnected(ctx, sb.TenantID, sb.ID)
-		if err != nil || connected {
-			// When the relay cannot be asked, trust the sandbox: the
-			// reconciler checks it against the provider.
-			return &sb, nil
-		}
-		s.log.Warn("pooled sandbox lost its agent; trying the next one", "sandbox", sb.ID, "pool", pool.Name)
-		// Hand it back first, so the caller's idempotency key is free for
-		// the next claim and the broken sandbox stays out of their list.
-		if err := s.store.unclaimPooled(ctx, sb.TenantID, sb.ID); err != nil {
-			return nil, err
-		}
-		if _, _, err := s.store.failSandbox(ctx, sb.TenantID, sb.ID, "the agent disconnected while the sandbox was in the pool", kindLost, false, s.tune.cleanupGrace); err != nil {
-			return nil, err
-		}
-		id := sb.ID
-		s.spawn(func(ctx context.Context) { _ = s.cleanupSandbox(ctx, pool.TenantID, id) })
 	}
 }
 
@@ -545,12 +604,23 @@ func (a sandboxAPI) finishCreate(ctx context.Context, sb sandboxRow, done <-chan
 	if err != nil {
 		return nil, err
 	}
-	expires := time.Now().Add(s.tune.userTokenTTL)
+	out := &farstarv1.CreateSandboxResponse{Sandbox: msg}
+	// A sandbox that is gone or past its expiry (deleted while it was being
+	// created, or a retry with the key of one deleted since) is reported as
+	// it is, but gets no token.
+	if sb.State == stateDeleted {
+		return connect.NewResponse(out), nil
+	}
+	expires, err := s.userTokenExpiry(&sb, s.tune.userTokenTTL)
+	if err != nil {
+		return connect.NewResponse(out), nil
+	}
 	tok, err := s.signToken(sb.TenantID, sb.ID, expires, token.ScopeExec, token.ScopeFiles, token.ScopePorts)
 	if err != nil {
 		return nil, err
 	}
-	return connect.NewResponse(&farstarv1.CreateSandboxResponse{Sandbox: msg, Token: tok, TokenExpiresAt: timestamppb.New(expires)}), nil
+	out.Token, out.TokenExpiresAt = tok, timestamppb.New(expires)
+	return connect.NewResponse(out), nil
 }
 
 // awaitSettled waits until the sandbox is no longer PENDING or PROVISIONING.
@@ -563,8 +633,18 @@ func (s *Server) awaitSettled(ctx context.Context, sb sandboxRow, done <-chan st
 			return sb, ctx.Err()
 		case <-done:
 			// A nil channel never fires; a closed one means this call's
-			// own work finished, whatever state that left.
-			return s.store.sandboxAny(ctx, sb.TenantID, sb.ID)
+			// own work finished. It normally settled the row; when it could
+			// not (the database failed), keep watching the row, which the
+			// reconciler settles.
+			done = nil
+			cur, err := s.store.sandboxAny(ctx, sb.TenantID, sb.ID)
+			if err != nil {
+				return sb, err
+			}
+			if cur.settled() {
+				return cur, nil
+			}
+			continue
 		case <-t.C:
 		}
 		cur, err := s.store.sandboxAny(ctx, sb.TenantID, sb.ID)
@@ -610,6 +690,9 @@ func decodeCursor(tok string) (*pageCursor, error) {
 // ListSandboxes implements farstar.v1.SandboxService.
 func (a sandboxAPI) ListSandboxes(ctx context.Context, req *connect.Request[farstarv1.ListSandboxesRequest]) (*connect.Response[farstarv1.ListSandboxesResponse], error) {
 	s, tenant, m := a.s, tenantFrom(ctx), req.Msg
+	if err := validateLabels(m.GetLabels()); err != nil {
+		return nil, err
+	}
 	size := int(m.GetPageSize())
 	switch {
 	case size < 0:
@@ -674,21 +757,36 @@ func (a sandboxAPI) DeleteSandbox(ctx context.Context, req *connect.Request[fars
 	return connect.NewResponse(&farstarv1.DeleteSandboxResponse{}), nil
 }
 
-// withLease runs fn while holding the sandbox's operation lease.
-func (s *Server) withLease(ctx context.Context, sb *sandboxRow, fn func() error) error {
-	ok, err := s.store.acquireLease(ctx, sb.TenantID, sb.ID, s.tune.opLease)
+// withLease runs fn while holding the sandbox's operation lease. fn gets the
+// sandbox as it is once the lease is held, so a state checked before taking
+// the lease is checked again.
+func (s *Server) withLease(ctx context.Context, sb *sandboxRow, fn func(cur sandboxRow) error) error {
+	holder, err := s.store.acquireLease(ctx, sb.TenantID, sb.ID, s.tune.opLease)
 	if err != nil {
 		return err
 	}
-	if !ok {
+	if holder == "" {
 		return aborted("another operation on sandbox %s is in progress", sb.ID)
 	}
 	defer func() {
-		if err := s.store.releaseLease(context.WithoutCancel(ctx), sb.TenantID, sb.ID); err != nil {
+		if err := s.store.releaseLease(context.WithoutCancel(ctx), sb.TenantID, sb.ID, holder); err != nil {
 			s.log.Error("could not release sandbox lease", "sandbox", sb.ID, "error", err)
 		}
 	}()
-	return fn()
+	cur, err := s.store.sandboxAny(ctx, sb.TenantID, sb.ID)
+	if errors.Is(err, errNotFound) {
+		return notFound("sandbox %s not found", sb.ID)
+	}
+	if err != nil {
+		return err
+	}
+	return fn(cur)
+}
+
+// changedMeanwhile is the error of a lifecycle call whose sandbox changed
+// state while the provider worked on it, for example because it was deleted.
+func changedMeanwhile(sb *sandboxRow) error {
+	return aborted("sandbox %s is now %s: it changed while the operation ran", sb.ID, sb.State)
 }
 
 // capabilityError maps a missing driver capability to FAILED_PRECONDITION
@@ -776,14 +874,26 @@ func (s *Server) stopRunning(ctx context.Context, sb sandboxRow, reason string) 
 	if _, err := conn.stopper("stop"); err != nil {
 		return sb, capabilityError(err)
 	}
-	err = s.withLease(ctx, &sb, func() error {
+	err = s.withLease(ctx, &sb, func(cur sandboxRow) error {
+		sb = cur
+		switch sb.State {
+		case stateRunning:
+		case stateStopped:
+			return nil // stopped meanwhile: nothing left to do
+		default:
+			return failedPrecondition("sandbox %s is %s; only a running sandbox can be stopped", sb.ID, sb.State)
+		}
 		if err := conn.stop(ctx, sb.ProviderSandboxID); err != nil {
 			return capabilityError(err)
 		}
-		var err error
 		bg := context.WithoutCancel(ctx)
-		if sb, _, err = s.store.stopSandbox(bg, sb.TenantID, sb.ID); err != nil {
+		next, applied, err := s.store.stopSandbox(bg, sb.TenantID, sb.ID)
+		if err != nil {
 			return err
+		}
+		sb = next
+		if !applied {
+			return changedMeanwhile(&sb)
 		}
 		return s.store.setSessionStopReason(bg, sb.TenantID, sb.ID, reason)
 	})
@@ -802,11 +912,24 @@ func (s *Server) startStopped(ctx context.Context, sb sandboxRow) (sandboxRow, e
 	if _, err := conn.stopper("start"); err != nil {
 		return sb, capabilityError(err)
 	}
+	// Before the provider is asked: a start that went over the limit would
+	// have to be stopped again. Concurrent starts can pass together.
+	if err := s.checkLimit(ctx, s.store.db, tenant, LimitRunningSandboxes); err != nil {
+		return sb, err
+	}
 	caCert, err := s.store.grantCACert(ctx, tenant, sb.ID)
 	if err != nil && !errors.Is(err, errNotFound) {
 		return sb, err
 	}
-	err = s.withLease(ctx, &sb, func() error {
+	err = s.withLease(ctx, &sb, func(cur sandboxRow) error {
+		sb = cur
+		switch sb.State {
+		case stateStopped:
+		case stateRunning:
+			return nil // started meanwhile: nothing left to do
+		default:
+			return failedPrecondition("sandbox %s is %s; only a stopped sandbox can be started", sb.ID, sb.State)
+		}
 		if err := conn.start(ctx, sb.ProviderSandboxID); err != nil {
 			return capabilityError(err)
 		}
@@ -826,8 +949,15 @@ func (s *Server) startStopped(ctx context.Context, sb sandboxRow) (sandboxRow, e
 			return unavailable("sandbox %s was started but its agent did not come back, so it was stopped again: %v", sb.ID, err)
 		}
 		bg := context.WithoutCancel(ctx)
-		if sb, _, err = s.store.restartSandbox(bg, tenant, sb.ID, tokenExpiry); err != nil {
+		next, applied, err := s.store.restartSandbox(bg, tenant, sb.ID, tokenExpiry)
+		if err != nil {
 			return err
+		}
+		sb = next
+		if !applied {
+			// Deleted or failed while it was starting; that transition
+			// queued the provider delete.
+			return changedMeanwhile(&sb)
 		}
 		return s.store.setSessionStopReason(bg, tenant, sb.ID, "")
 	})
@@ -835,7 +965,23 @@ func (s *Server) startStopped(ctx context.Context, sb sandboxRow) (sandboxRow, e
 }
 
 // userScopes are the scopes CreateSandboxToken may hand out.
-var userScopes = []string{token.ScopeExec, token.ScopeFiles, token.ScopePorts}
+var userScopes = []string{token.ScopeExec, token.ScopeFiles, token.ScopePorts, token.ScopeDesktop, token.ScopeDesktopView}
+
+// userTokenExpiry is when a user token issued now for the sandbox expires:
+// after ttl, but never after the sandbox itself. A sandbox that has already
+// expired gets no token.
+func (s *Server) userTokenExpiry(sb *sandboxRow, ttl time.Duration) (time.Time, error) {
+	expires := time.Now().Add(ttl)
+	if sb.ExpiresAt != nil {
+		if !sb.ExpiresAt.After(time.Now()) {
+			return time.Time{}, failedPrecondition("sandbox %s has expired", sb.ID)
+		}
+		if sb.ExpiresAt.Before(expires) {
+			expires = *sb.ExpiresAt
+		}
+	}
+	return expires, nil
+}
 
 // CreateSandboxToken implements farstar.v1.SandboxService.
 func (a sandboxAPI) CreateSandboxToken(ctx context.Context, req *connect.Request[farstarv1.CreateSandboxTokenRequest]) (*connect.Response[farstarv1.CreateSandboxTokenResponse], error) {
@@ -850,14 +996,14 @@ func (a sandboxAPI) CreateSandboxToken(ctx context.Context, req *connect.Request
 	var scopes []string
 	for _, sc := range m.GetScopes() {
 		if !slices.Contains(userScopes, sc) {
-			return nil, invalidArgument("scope %q is not one of exec, files, ports", sc)
+			return nil, invalidArgument("scope %q is not one of %s", sc, strings.Join(userScopes, ", "))
 		}
 		if !slices.Contains(scopes, sc) {
 			scopes = append(scopes, sc)
 		}
 	}
 	if len(scopes) == 0 {
-		return nil, invalidArgument("at least one scope is required: exec, files or ports")
+		return nil, invalidArgument("at least one scope is required: one of %s", strings.Join(userScopes, ", "))
 	}
 	ttl, err := validateDuration("ttl", m.GetTtl())
 	if err != nil {
@@ -867,7 +1013,10 @@ func (a sandboxAPI) CreateSandboxToken(ctx context.Context, req *connect.Request
 		ttl = s.tune.userTokenTTL
 	}
 	ttl = min(ttl, s.tune.maxTokenTTL)
-	expires := time.Now().Add(ttl)
+	expires, err := s.userTokenExpiry(&sb, ttl)
+	if err != nil {
+		return nil, err
+	}
 	tok, err := s.signToken(tenant, sb.ID, expires, scopes...)
 	if err != nil {
 		return nil, err
@@ -896,8 +1045,8 @@ func (a sandboxAPI) CreateSnapshot(ctx context.Context, req *connect.Request[far
 	if snap.Name == "" {
 		snap.Name = snap.ID
 	}
-	if len(snap.Name) > maxLabelValue {
-		return nil, invalidArgument("the snapshot name is too long")
+	if len(snap.Name) > maxLabelValue || hasNUL(snap.Name) {
+		return nil, invalidArgument("the snapshot name is too long or contains NUL")
 	}
 	conn, err := s.sandboxConnection(ctx, &sb)
 	if err != nil {
@@ -909,7 +1058,10 @@ func (a sandboxAPI) CreateSnapshot(ctx context.Context, req *connect.Request[far
 	snap.ConnectionID, snap.Provider = conn.row.ID, conn.row.Provider
 	snap.IncludesMemory = conn.drv.Capabilities().MemorySnapshot
 
-	err = s.withLease(ctx, &sb, func() error {
+	err = s.withLease(ctx, &sb, func(cur sandboxRow) error {
+		if cur.State != stateRunning && cur.State != stateStopped {
+			return failedPrecondition("sandbox %s is %s; only a running or stopped sandbox can be snapshotted", cur.ID, cur.State)
+		}
 		ref, err := conn.snapshot(ctx, sb.ProviderSandboxID, snap.Name)
 		if err != nil {
 			return capabilityError(err)

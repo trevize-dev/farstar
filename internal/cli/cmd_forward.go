@@ -3,18 +3,23 @@ package cli
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"farstar.sh/farstar/internal/agentapi"
@@ -92,35 +97,87 @@ func runForward(ctx context.Context, a *app, c *command, args []string) error {
 		return err
 	}
 
-	var (
-		wg    sync.WaitGroup
-		errMu sync.Mutex
-	)
+	var errMu sync.Mutex
+	err = serveForward(ctx, ln, func(ctx context.Context) (io.ReadWriteCloser, error) {
+		return sess.dialPort(ctx, remotePort)
+	}, func(err error) {
+		errMu.Lock()
+		a.printError(classify(err))
+		errMu.Unlock()
+	})
+	if ctx.Err() != nil {
+		return nil // interrupted: the normal way to stop
+	}
+	return err
+}
+
+// maxForwardConns bounds the connections one forward carries at a time.
+// Further clients wait in the listen backlog until one ends.
+const maxForwardConns = 256
+
+// serveForward accepts connections on ln and pipes each to a connection
+// from dial, until ctx ends or ln fails for good. Every piped connection is
+// closed and waited for before it returns, whatever ended it. A temporary
+// accept error (such as running out of file descriptors) is waited out
+// instead of ending the forward. onDialErr, when set, hears about
+// connections whose sandbox side could not be reached.
+func serveForward(ctx context.Context, ln net.Listener, dial func(context.Context) (io.ReadWriteCloser, error), onDialErr func(error)) error {
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel() // ends the pipes of open connections
+		wg.Wait()
+	}()
+	slots := make(chan struct{}, maxForwardConns)
+	backoff := 5 * time.Millisecond
 	for {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		conn, err := ln.Accept()
 		if err != nil {
-			wg.Wait()
+			<-slots
 			if ctx.Err() != nil {
-				return nil // interrupted: the normal way to stop
+				return ctx.Err()
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() || isTemporaryAccept(err) {
+				select {
+				case <-time.After(backoff):
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				backoff = min(2*backoff, time.Second)
+				continue
 			}
 			return err
 		}
+		backoff = 5 * time.Millisecond
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			remote, err := sess.dialPort(ctx, remotePort)
+			defer func() { <-slots }()
+			remote, err := dial(ctx)
 			if err != nil {
 				_ = conn.Close()
-				if ctx.Err() == nil {
-					errMu.Lock()
-					a.printError(classify(err))
-					errMu.Unlock()
+				if ctx.Err() == nil && onDialErr != nil {
+					onDialErr(err)
 				}
 				return
 			}
 			pipe(ctx, conn, remote)
 		}()
 	}
+}
+
+// isTemporaryAccept reports accept errors that go away on their own: the
+// process or system ran out of file descriptors, or a connection was
+// aborted before it was accepted.
+func isTemporaryAccept(err error) bool {
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) ||
+		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.ENOBUFS)
 }
 
 type exposeResult struct {
@@ -296,6 +353,22 @@ func pipe(ctx context.Context, local net.Conn, remote io.ReadWriteCloser) {
 }
 
 func defaultOpenBrowser(link string) error {
+	u, err := url.Parse(link)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return fmt.Errorf("refusing to open %q: not an http(s) link", link)
+	}
+	if u.RawQuery != "" && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		// A query can carry a token, and xdg-open starts the browser with
+		// the link as an argument, visible to every user of this machine
+		// for as long as the browser runs. Point it at a private file that
+		// forwards to the link instead. (open on macOS and the Windows
+		// shell hand the link over without a long-lived argument.)
+		page, err := writeRedirectPage(link)
+		if err != nil {
+			return err
+		}
+		link = page
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
@@ -310,4 +383,49 @@ func defaultOpenBrowser(link string) error {
 	}
 	go func() { _ = cmd.Wait() }()
 	return nil
+}
+
+// redirectPageMaxAge is how long a page written by writeRedirectPage is kept
+// before a later call removes it.
+const redirectPageMaxAge = 2 * time.Minute
+
+// writeRedirectPage writes a page that sends the browser on to link into a
+// directory only the user can read, and returns its path. Pages older than
+// redirectPageMaxAge are removed first.
+func writeRedirectPage(link string) (string, error) {
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(base, "farstar", "open")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > redirectPageMaxAge {
+				_ = os.Remove(filepath.Join(dir, e.Name()))
+			}
+		}
+	}
+	js, err := json.Marshal(link) // escapes <, > and & as well
+	if err != nil {
+		return "", err
+	}
+	page := "<!doctype html><meta charset=utf-8><meta name=referrer content=no-referrer>" +
+		"<meta http-equiv=refresh content=\"0;url=" + html.EscapeString(link) + "\">" +
+		"<script>location.replace(" + string(js) + ")</script>\n"
+	f, err := os.CreateTemp(dir, "open-*.html")
+	if err != nil {
+		return "", err
+	}
+	if _, err := f.WriteString(page); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	return f.Name(), nil
 }

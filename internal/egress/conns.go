@@ -17,8 +17,9 @@ type liveSet struct {
 	m  map[*trackedConn]struct{}
 }
 
-func (s *liveSet) track(c net.Conn) *trackedConn {
-	tc := &trackedConn{Conn: c, set: s}
+// track adds c to the set. onClose, if not nil, runs once when c is closed.
+func (s *liveSet) track(c net.Conn, onClose func()) *trackedConn {
+	tc := &trackedConn{Conn: c, set: s, onClose: onClose}
 	s.mu.Lock()
 	s.m[tc] = struct{}{}
 	s.mu.Unlock()
@@ -46,8 +47,9 @@ func (s *liveSet) closeAll() {
 // trackedConn removes itself from its set when closed.
 type trackedConn struct {
 	net.Conn
-	set  *liveSet
-	once sync.Once
+	set     *liveSet
+	onClose func()
+	once    sync.Once
 }
 
 func (c *trackedConn) Close() error {
@@ -55,6 +57,9 @@ func (c *trackedConn) Close() error {
 		c.set.mu.Lock()
 		delete(c.set.m, c)
 		c.set.mu.Unlock()
+		if c.onClose != nil {
+			c.onClose()
+		}
 	})
 	return c.Conn.Close()
 }
@@ -90,6 +95,46 @@ func (c *replayConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
 // CloseWrite half-closes the underlying connection when it supports it.
 func (c *replayConn) CloseWrite() error {
+	type closeWriter interface{ CloseWrite() error }
+	if cw, ok := c.Conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
+// meteredConn tells the proxy's Meter about every byte read and written.
+type meteredConn struct {
+	net.Conn
+	tenant string
+	meter  func(tenant string, n int64)
+}
+
+// metered wraps c so its traffic is counted, when the proxy has a Meter.
+func (p *Proxy) metered(c net.Conn, tenant string) net.Conn {
+	if p.cfg.Meter == nil || tenant == "" {
+		return c
+	}
+	return &meteredConn{Conn: c, tenant: tenant, meter: p.cfg.Meter}
+}
+
+func (c *meteredConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.meter(c.tenant, int64(n))
+	}
+	return n, err
+}
+
+func (c *meteredConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if n > 0 {
+		c.meter(c.tenant, int64(n))
+	}
+	return n, err
+}
+
+// CloseWrite half-closes the underlying connection when it supports it.
+func (c *meteredConn) CloseWrite() error {
 	type closeWriter interface{ CloseWrite() error }
 	if cw, ok := c.Conn.(closeWriter); ok {
 		return cw.CloseWrite()

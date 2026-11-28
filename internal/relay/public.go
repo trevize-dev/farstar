@@ -2,7 +2,6 @@ package relay
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -18,8 +17,8 @@ import (
 // Public ports are sandbox ports published on a hostname of their own,
 // <label>.<preview domain>, with a random label. Unlike previews they need
 // no Farstar token: the relay forwards everything to the port as it arrived,
-// Authorization and cookies included, and the application there
-// authenticates its users itself.
+// Authorization and cookies included (except the relay's own cookies of
+// other hosts), and the application there authenticates its users itself.
 //
 // The relay keeps no state of its own about them. It asks a
 // PublicPortResolver (the control plane's database) which sandbox and port
@@ -42,6 +41,9 @@ func ValidPublicLabel(s string) bool { return publicLabel.MatchString(s) }
 type PublicPort struct {
 	Sandbox string
 	Port    int
+	// Tenant owns the sandbox; empty when the resolver does not say. It is
+	// what a TenantPolicy is asked about.
+	Tenant string
 }
 
 // ErrNoPublicPort is returned by a PublicPortResolver for a label that does
@@ -228,9 +230,27 @@ func (r *Relay) servePublic(w http.ResponseWriter, req *http.Request, label stri
 		http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if peer := r.peerForPublic(req, label, p.Sandbox); peer != "" {
-		r.forwardToPeer(w, req, p.Sandbox, peer)
+	hop, ok := r.checkHop(req, p.Sandbox)
+	if !ok {
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
+	}
+	if rf := r.checkTenant(req.Context(), p.Sandbox, p.Tenant); rf != nil {
+		if rf.Blocked {
+			// A suspended account's public hosts answer as if they did
+			// not exist.
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		if r.refuseTenant(w, req, p.Sandbox, p.Tenant, false, true) {
+			return
+		}
+	}
+	if !hop {
+		if peer := r.peerFor(p.Sandbox, classData); peer != "" {
+			r.forwardToPeer(w, req, p.Sandbox, peer)
+			return
+		}
 	}
 	ctx, cancel := context.WithCancel(req.Context())
 	defer cancel()
@@ -256,6 +276,11 @@ func (r *Relay) newPublicProxy() *httputil.ReverseProxy {
 				// Behind a TLS-terminating load balancer.
 				pr.Out.Header.Set("X-Forwarded-Proto", proto)
 			}
+			// The relay sets its cookies host-only, so a browser sends them
+			// here only when something set them for a wider domain. They
+			// never reach an application.
+			stripFarstarCookies(pr.Out.Header)
+			pr.Out.Header.Del(hopHeader)
 		},
 		Transport: &http.Transport{
 			DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
@@ -279,6 +304,7 @@ func (r *Relay) newPublicProxy() *httputil.ReverseProxy {
 			code := http.StatusBadGateway
 			msg := "the application did not answer"
 			if errors.Is(err, errNotConnected) {
+				w.Header().Set(MissHeader, "1")
 				code, msg = http.StatusServiceUnavailable, "the sandbox is not running"
 			} else if req.Context().Err() != nil {
 				return
@@ -286,79 +312,4 @@ func (r *Relay) newPublicProxy() *httputil.ReverseProxy {
 			http.Error(w, msg, code)
 		},
 	}
-}
-
-// publicStatusPath is how replicas ask each other which of them holds the
-// tunnel of a public label's sandbox. Knowing the label already gives access
-// to the port, so the answer reveals nothing more.
-const publicStatusPrefix = "/v1/public-ports/"
-
-// servePublicStatus answers a replica's question.
-func (r *Relay) servePublicStatus(w http.ResponseWriter, req *http.Request, label string) {
-	if r.cfg.PublicPorts == nil || !ValidPublicLabel(label) {
-		writeError(w, http.StatusNotFound, "not found")
-		return
-	}
-	p, err := r.resolvePublic(req.Context(), label, false)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "not found")
-		return
-	}
-	writeJSON(w, http.StatusOK, publicStatus{Sandbox: p.Sandbox, Connected: r.Status(p.Sandbox).Connected})
-}
-
-type publicStatus struct {
-	Sandbox   string `json:"sandbox"`
-	Connected bool   `json:"connected"`
-}
-
-// peerForPublic is peerFor for a public label, which comes without a token.
-func (r *Relay) peerForPublic(req *http.Request, label, sandbox string) string {
-	if r.cfg.Peers == nil || req.Header.Get(hopHeader) != "" || r.Status(sandbox).Connected {
-		return ""
-	}
-	r.peerMu.Lock()
-	if e, ok := r.peerCache[sandbox]; ok && r.cfg.Now().Before(e.expires) {
-		r.peerMu.Unlock()
-		return e.url
-	}
-	r.peerMu.Unlock()
-	peers := r.cfg.Peers(req.Context())
-	if len(peers) == 0 {
-		return ""
-	}
-	ctx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
-	defer cancel()
-	hc := &http.Client{Transport: hopTransport{r.peerTransport}}
-	found := make(chan string, len(peers))
-	for _, p := range peers {
-		go func() {
-			preq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(p, "/")+publicStatusPrefix+label, nil)
-			if err != nil {
-				found <- ""
-				return
-			}
-			resp, err := hc.Do(preq)
-			if err != nil {
-				found <- ""
-				return
-			}
-			defer resp.Body.Close()
-			var st publicStatus
-			if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&st) == nil && st.Connected && st.Sandbox == sandbox {
-				found <- p
-				return
-			}
-			found <- ""
-		}()
-	}
-	for range peers {
-		if p := <-found; p != "" {
-			r.peerMu.Lock()
-			r.peerCache[sandbox] = peerEntry{url: p, expires: r.cfg.Now().Add(peerCacheTTL)}
-			r.peerMu.Unlock()
-			return p
-		}
-	}
-	return ""
 }

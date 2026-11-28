@@ -22,6 +22,9 @@ type EgressResolverConfig struct {
 	// it must match the control plane's.
 	SecretStores secretstore.Options
 	Logger       *slog.Logger
+	// Gate, when set, refuses suspended tenants and tenants over their
+	// egress traffic allowance (see TenantGate).
+	Gate *TenantGate
 }
 
 // NewEgressResolver returns the grant resolver for an egress proxy that runs
@@ -40,7 +43,7 @@ func NewEgressResolver(ctx context.Context, cfg EgressResolverConfig) (egress.Gr
 	if err != nil {
 		return nil, nil, fmt.Errorf("control: database: %w", err)
 	}
-	s := &Server{log: cfg.Logger, store: &store{db: db}, box: &sealer{ring: cfg.Keyring}, refs: newRefCache(cfg.SecretStores)}
+	s := &Server{log: cfg.Logger, store: &store{db: db}, box: &sealer{ring: cfg.Keyring}, refs: newRefCache(cfg.SecretStores), gate: cfg.Gate}
 	s.authorities.entries = map[string]cachedAuthority{}
 	return grantResolver{s}, db.Close, nil
 }

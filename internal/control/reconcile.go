@@ -20,14 +20,25 @@ import (
 // reconcileBatch bounds how many rows one pass takes.
 const reconcileBatch = 100
 
-// each runs fn for every item concurrently and waits. Provider calls inside
-// fn are bounded by their deadlines and by the per-connection bulkhead, so a
-// provider that hangs delays a pass by one deadline at most and takes no
-// capacity from other connections.
+// reconcileParallel bounds how many items of a pass run at once. It stays
+// well below the per-connection bulkhead (maxInFlight), so a pass whose rows
+// all sit on one connection does not fill that connection's slots and make
+// its own calls, or the API's, fail fast.
+const reconcileParallel = 16
+
+// each runs fn for the items, at most reconcileParallel at a time, and waits.
+// Provider calls inside fn are bounded by their deadlines and by the
+// per-connection bulkhead, so a provider that hangs delays a pass by a few
+// deadlines at most and takes no capacity from other connections.
 func each[T any](items []T, fn func(T)) {
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, reconcileParallel)
 	for _, it := range items {
-		wg.Go(func() { fn(it) })
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			fn(it)
+		})
 	}
 	wg.Wait()
 }
@@ -47,8 +58,14 @@ func (s *Server) reapExpired(ctx context.Context) error {
 		return err
 	}
 	each(rows, func(sb sandboxRow) {
-		if _, err := s.store.deleteSandbox(ctx, sb.TenantID, sb.ID, false, s.tune.cleanupGrace); err != nil {
+		// Another replica may reap the same rows: only the one whose
+		// transition applied logs it and runs the provider delete.
+		applied, err := s.store.expireSandbox(ctx, sb.TenantID, sb.ID, s.tune.cleanupGrace)
+		if err != nil {
 			s.log.Error("could not delete expired sandbox", "sandbox", sb.ID, "error", err)
+			return
+		}
+		if !applied {
 			return
 		}
 		s.log.Info("sandbox expired", "sandbox", sb.ID, "tenant", sb.TenantID)
@@ -114,7 +131,7 @@ func (s *Server) reconcilePools(ctx context.Context) error {
 		}
 	})
 
-	planned, pools, err := s.store.planRefills(ctx, s.tune.poolBurst)
+	planned, pools, err := s.store.planRefills(ctx, s.tune.poolBurst, s.poolRoom)
 	if err != nil {
 		return err
 	}
@@ -136,7 +153,10 @@ func (s *Server) reconcilePools(ctx context.Context) error {
 }
 
 // checkLiveness compares RUNNING sandboxes with their provider: one that is
-// gone becomes FAILED, one the provider stopped (auto-stop) becomes STOPPED.
+// gone or in an error state becomes FAILED, one the provider stopped
+// (auto-stop) becomes STOPPED. A pool sandbox that nobody holds is failed and
+// deleted instead of stopped. Sandboxes under an operation lease are skipped
+// (see claimLivenessBatch).
 func (s *Server) checkLiveness(ctx context.Context) error {
 	rows, err := s.store.claimLivenessBatch(ctx, s.tune.livenessEvery, reconcileBatch)
 	if err != nil {
@@ -159,6 +179,18 @@ func (s *Server) checkLiveness(ctx context.Context) error {
 		case err != nil:
 			// Unknown is not gone: try again next time.
 			s.log.Debug("sandbox liveness check failed", "sandbox", sb.ID, "error", err)
+		case sb.Unassigned && (psb.State == provider.StateStopped || psb.State == provider.StateError):
+			// A pool sandbox nobody holds is of no use stopped: nothing
+			// would ever start it again. Fail it and delete it; the pool
+			// is refilled.
+			msg := "the provider stopped the sandbox while it was in the pool"
+			if psb.State == provider.StateError {
+				msg = "the sandbox failed at the provider while it was in the pool"
+			}
+			s.failAndDrop(ctx, &sb, msg)
+			s.wake()
+		case psb.State == provider.StateError:
+			s.failAndDrop(ctx, &sb, "the sandbox failed at the provider")
 		case psb.State == provider.StateStopped:
 			if _, _, err := s.store.stopSandbox(ctx, sb.TenantID, sb.ID); err != nil {
 				s.log.Error("could not mark sandbox stopped", "sandbox", sb.ID, "error", err)
@@ -166,6 +198,20 @@ func (s *Server) checkLiveness(ctx context.Context) error {
 		}
 	})
 	return nil
+}
+
+// failAndDrop fails a running sandbox that is broken at the provider and
+// deletes it there.
+func (s *Server) failAndDrop(ctx context.Context, sb *sandboxRow, msg string) {
+	_, ok, err := s.store.failSandbox(ctx, sb.TenantID, sb.ID, msg, kindLost, false, s.tune.cleanupGrace)
+	if err != nil {
+		s.log.Error("could not fail sandbox", "sandbox", sb.ID, "error", err)
+		return
+	}
+	if ok {
+		s.log.Warn("sandbox failed at the provider", "sandbox", sb.ID, "tenant", sb.TenantID, "reason", msg)
+		s.dropSandbox(ctx, sb.TenantID, sb.ID)
+	}
 }
 
 // renewTokens replaces the agent token of running sandboxes well before it
@@ -193,6 +239,12 @@ func (s *Server) renewTokens(ctx context.Context) error {
 
 func (s *Server) renewToken(ctx context.Context, sb *sandboxRow) error {
 	expiry := s.agentTokenExpiry(sb)
+	if !expiry.After(time.Now()) {
+		// The sandbox itself has expired: a token would be born expired and
+		// a restart would wait for an agent that cannot connect. The reaper
+		// deletes the sandbox.
+		return nil
+	}
 	next, err := s.signToken(sb.TenantID, sb.ID, expiry, token.ScopeAgent)
 	if err != nil {
 		return err
@@ -214,11 +266,11 @@ func (s *Server) renewToken(ctx context.Context, sb *sandboxRow) error {
 	}
 	// Last resort: start the agent again through the provider. Hold the
 	// operation lease so this does not interleave with a stop or a start.
-	ok, err := s.store.acquireLease(ctx, sb.TenantID, sb.ID, s.tune.opLease)
-	if err != nil || !ok {
+	holder, err := s.store.acquireLease(ctx, sb.TenantID, sb.ID, s.tune.opLease)
+	if err != nil || holder == "" {
 		return fmt.Errorf("push through the relay: %w (restart postponed: the sandbox is busy)", pushErr)
 	}
-	defer func() { _ = s.store.releaseLease(context.WithoutCancel(ctx), sb.TenantID, sb.ID) }()
+	defer func() { _ = s.store.releaseLease(context.WithoutCancel(ctx), sb.TenantID, sb.ID, holder) }()
 	cur, err := s.store.sandboxAny(ctx, sb.TenantID, sb.ID)
 	if err != nil || cur.State != stateRunning {
 		return err

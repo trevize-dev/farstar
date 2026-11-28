@@ -144,6 +144,13 @@ func (r grantResolver) Resolve(ctx context.Context, sandbox egress.Sandbox) (*eg
 	if sandbox.Tenant != "" && sandbox.Tenant != row.TenantID {
 		return nil, egress.ErrNoGrant
 	}
+	// A suspended tenant, one being deleted, or one over its egress
+	// traffic allowance is refused with a reason the sandbox sees.
+	if s.gate != nil {
+		if rf := s.gate.check(ctx, row.TenantID, TrafficEgress); rf != nil {
+			return nil, egressRefusal(rf)
+		}
+	}
 
 	ca := s.authorities.get(sandbox.ID, row.CACert)
 	if ca == nil {

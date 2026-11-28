@@ -2,12 +2,13 @@ import { timestampFromDate } from "@bufbuild/protobuf/wkt";
 import { type Client, type Interceptor, createClient } from "@connectrpc/connect";
 import { createConnectTransport } from "@connectrpc/connect-web";
 
-import { type Duration, toProtoDuration } from "./duration.js";
+import { type Duration, durationSeconds, toProtoDuration } from "./duration.js";
 import { AuthenticationError, FarstarError } from "./errors.js";
 import {
   ConnectionService,
   EnvironmentService,
   PoolService,
+  PublicPortService,
   type Sandbox as PbSandbox,
   SandboxService,
   SecretService,
@@ -24,6 +25,7 @@ import {
   type Pool,
   type PreviewScheme,
   type Provider,
+  type PublicPort,
   type Resources,
   type HeaderFormat,
   type Secret,
@@ -37,6 +39,7 @@ import {
   toPool,
   toProbeStep,
   toProvider,
+  toPublicPort,
   toSandboxInfo,
   toPbHeaderFormat,
   toSecret,
@@ -47,6 +50,9 @@ import {
 } from "./types.js";
 
 const DEFAULT_BASE_URL = "https://api.farstar.sh";
+
+/** Default limit for one control-plane call; snapshots may take up to 10 minutes. */
+const DEFAULT_TIMEOUT_SECONDS = 15 * 60;
 
 // The SDK runs in runtimes without `process`, so it is looked up, not assumed.
 declare const process: { env?: { [name: string]: string | undefined } } | undefined;
@@ -65,6 +71,12 @@ export interface FarstarOptions {
   baseUrl?: string;
   /** A custom fetch, for proxies, logging or tests. */
   fetch?: FetchLike;
+  /**
+   * How long one control-plane call may take before it fails with
+   * "deadline_exceeded". Defaults to 15 minutes. Relay calls (exec, files,
+   * terminals) have no default limit: use their `timeout` or `signal`.
+   */
+  timeout?: Duration;
 }
 
 export interface ConnectOptions {
@@ -184,9 +196,14 @@ class Sandboxes {
 
   /** Lists sandboxes, following pages until `limit` or the end. */
   async list(options: ListSandboxesOptions = {}): Promise<Sandbox[]> {
+    if (options.limit !== undefined && (!Number.isInteger(options.limit) || options.limit < 0)) {
+      throw new FarstarError("invalid_argument", `Invalid limit: ${options.limit}. Use a whole number of 0 or more.`);
+    }
     const limit = options.limit ?? Number.POSITIVE_INFINITY;
     const out: Sandbox[] = [];
+    if (limit === 0) return out;
     let pageToken = "";
+    const seen = new Set<string>([pageToken]);
     do {
       const res = await rpc(
         this.client.listSandboxes({
@@ -200,6 +217,10 @@ class Sandboxes {
         if (out.length < limit) out.push(this.wrap(pb));
       }
       pageToken = res.nextPageToken;
+      // A server that hands back a token it gave before would loop forever:
+      // stop there, as the Python SDK does.
+      if (seen.has(pageToken)) break;
+      seen.add(pageToken);
     } while (pageToken !== "" && out.length < limit);
     return out;
   }
@@ -292,6 +313,45 @@ class Connections {
   async test(id: string, options: { image?: string } = {}): Promise<ConnectionTestResult> {
     const res = await rpc(this.client.testConnection({ id, image: options.image }));
     return { ok: res.ok, steps: res.steps.map(toProbeStep) };
+  }
+}
+
+export interface ListPublicPortsOptions {
+  /** Only this sandbox's ports. Defaults to all of the tenant's. */
+  sandboxId?: string;
+}
+
+function checkPort(port: number): void {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new FarstarError("invalid_argument", `Invalid port: ${port}. Use a number from 1 to 65535.`);
+  }
+}
+
+class PublicPorts {
+  /** @internal */
+  constructor(private readonly client: Client<typeof PublicPortService>) {}
+
+  /**
+   * Publishes a port of a sandbox on a public hostname, reachable without a
+   * Farstar token. Anyone with the URL reaches the port, so only publish a
+   * port whose application authenticates its users itself. Publishing a port
+   * that is already public returns its existing hostname.
+   */
+  async publish(sandboxId: string, port: number): Promise<PublicPort> {
+    checkPort(port);
+    const res = await rpc(this.client.publishPort({ sandboxId, port }));
+    return toPublicPort(required(res.publicPort, "public port"));
+  }
+
+  async list(options: ListPublicPortsOptions = {}): Promise<PublicPort[]> {
+    const res = await rpc(this.client.listPublicPorts({ sandboxId: options.sandboxId ?? "" }));
+    return res.publicPorts.map(toPublicPort);
+  }
+
+  /** Revokes the hostname and closes connections open through it. */
+  async unpublish(sandboxId: string, port: number): Promise<void> {
+    checkPort(port);
+    await rpc(this.client.unpublishPort({ sandboxId, port }));
   }
 }
 
@@ -504,7 +564,7 @@ class SecretStores {
   }
 }
 
-export type { Connections, Pools, Sandboxes, SecretStores, Secrets, Snapshots, UsageApi };
+export type { Connections, Pools, PublicPorts, Sandboxes, SecretStores, Secrets, Snapshots, UsageApi };
 
 /** The Farstar client. */
 export class Farstar {
@@ -518,6 +578,8 @@ export class Farstar {
   readonly secretStores: SecretStores;
   /** Warm pools of pre-created sandboxes. */
   readonly pools: Pools;
+  /** Ports published on public hostnames, reachable without a token; see docs/public-ports.md. */
+  readonly publicPorts: PublicPorts;
   /** How much sandbox time was used. */
   readonly usage: UsageApi;
   /** Named, long-lived units of work in sandboxes; see docs/sessions.md. */
@@ -532,13 +594,26 @@ export class Farstar {
         "No API key. Pass new Farstar({ apiKey }) or set the FARSTAR_API_KEY environment variable.",
       );
     }
-    const baseUrl = (options.baseUrl ?? env("FARSTAR_API_URL") ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+    const baseUrl = (options.baseUrl ?? env("FARSTAR_API_URL") ?? DEFAULT_BASE_URL).trim().replace(/\/+$/, "");
+    if (!/^https?:\/\/[^/?#]+/i.test(baseUrl)) {
+      throw new FarstarError(
+        "invalid_argument",
+        `Invalid API URL: "${baseUrl}". Use an http:// or https:// URL, such as ${DEFAULT_BASE_URL}.`,
+      );
+    }
+    const timeoutSeconds = durationSeconds(options.timeout ?? DEFAULT_TIMEOUT_SECONDS);
+    if (timeoutSeconds <= 0) throw new FarstarError("invalid_argument", "The timeout must be longer than zero.");
     const fetch = options.fetch ?? defaultFetch;
     const auth: Interceptor = (next) => (req) => {
       req.header.set("Authorization", `Bearer ${apiKey}`);
       return next(req);
     };
-    const transport = createConnectTransport({ baseUrl, fetch, interceptors: [auth] });
+    const transport = createConnectTransport({
+      baseUrl,
+      fetch,
+      interceptors: [auth],
+      defaultTimeoutMs: Math.ceil(timeoutSeconds * 1000),
+    });
     const sandboxes = createClient(SandboxService, transport);
     this.sandboxes = new Sandboxes(sandboxes, fetch);
     this.snapshots = new Snapshots(sandboxes);
@@ -546,6 +621,7 @@ export class Farstar {
     this.secrets = new Secrets(createClient(SecretService, transport));
     this.secretStores = new SecretStores(createClient(SecretStoreService, transport));
     this.pools = new Pools(createClient(PoolService, transport));
+    this.publicPorts = new PublicPorts(createClient(PublicPortService, transport));
     this.usage = new UsageApi(createClient(UsageService, transport));
     this.sessions = new Sessions(createClient(SessionService, transport));
     this.environments = new Environments(createClient(EnvironmentService, transport));
@@ -557,6 +633,8 @@ export class Farstar {
    * sandbox and hands the page its ID, relay URL and a token.
    */
   static connect(options: ConnectOptions): Sandbox {
+    if (options.id === "") throw new FarstarError("invalid_argument", "The sandbox ID is empty.");
+    if (options.token === "") throw new FarstarError("invalid_argument", "The sandbox token is empty.");
     const refresh = options.refreshToken;
     return new Sandbox({
       id: options.id,

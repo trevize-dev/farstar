@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -101,8 +105,8 @@ type endStream struct {
 // cachedSession returns the envd session for a sandbox, asking the control
 // API when the driver has not seen the sandbox before.
 func (d *Driver) cachedSession(ctx context.Context, op, id string) (session, error) {
-	if v, ok := d.sessions.Load(id); ok {
-		return v.(session), nil
+	if s, ok := d.sessions.Load(id); ok {
+		return s, nil
 	}
 	detail, err := d.getDetail(ctx, op, id)
 	if err != nil {
@@ -130,8 +134,19 @@ func defaultEnvdURL(id, domain string) string {
 	return fmt.Sprintf("https://%d-%s.%s", envdPort, id, domain)
 }
 
+// sandboxIDPattern is what an E2B sandbox ID may look like. The ID becomes
+// part of envd's host name, so anything else could redirect the request
+// (and its access token) to another host.
+var sandboxIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,62}$`)
+
 // envdRequest builds a request to envd with the headers every call carries.
 func (d *Driver) envdRequest(ctx context.Context, method, id string, s session, path string, body io.Reader) (*http.Request, error) {
+	if !sandboxIDPattern.MatchString(id) {
+		return nil, fmt.Errorf("sandbox id %q is not a valid E2B sandbox ID", id)
+	}
+	if !provider.ValidHostname(s.domain) {
+		return nil, fmt.Errorf("sandbox domain %q is not a host name", s.domain)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, d.envdURL(id, s.domain)+path, body)
 	if err != nil {
 		return nil, err
@@ -366,6 +381,17 @@ func (d *Driver) exec(ctx context.Context, op, id string, cmd []string, opts pro
 				return res, errf(op, provider.KindUnavailable, "envd reported an exit without a start")
 			}
 			res.ExitCode = int(ev.Event.End.ExitCode)
+			if msg := ev.Event.End.Error; msg != "" {
+				// envd's reason the process ended badly (a signal, a wait
+				// failure). Keep it where the caller looks for errors.
+				if len(res.Stderr) > 0 && !bytes.HasSuffix(res.Stderr, []byte("\n")) {
+					res.Stderr = appendCapped(res.Stderr, []byte("\n"))
+				}
+				res.Stderr = appendCapped(res.Stderr, []byte("envd: "+msg+"\n"))
+				if res.ExitCode == 0 {
+					res.ExitCode = -1 // an error is never success
+				}
+			}
 			if !ev.Event.End.Exited && res.ExitCode == 0 {
 				// Killed by a signal: there is no exit code, and zero would
 				// read as success.
@@ -393,14 +419,17 @@ func readEnvelope(r io.Reader) (byte, []byte, error) {
 	if size > maxEnvelope {
 		return 0, nil, fmt.Errorf("stream message of %d bytes exceeds the %d byte limit", size, maxEnvelope)
 	}
-	payload := make([]byte, size)
-	if _, err := io.ReadFull(r, payload); err != nil {
-		if errors.Is(err, io.EOF) {
+	// Grow the buffer as bytes arrive instead of trusting the header with
+	// an up-front allocation of up to maxEnvelope.
+	var buf bytes.Buffer
+	n, err := io.CopyN(&buf, r, int64(size))
+	if err != nil {
+		if errors.Is(err, io.EOF) || n < int64(size) {
 			err = io.ErrUnexpectedEOF
 		}
 		return 0, nil, err
 	}
-	return head[0], payload, nil
+	return head[0], buf.Bytes(), nil
 }
 
 // appendCapped appends data to buf, dropping what would exceed maxOutput.
@@ -419,13 +448,18 @@ func appendCapped(buf, data []byte) []byte {
 // user the owner. envd has no way to set permissions on upload, so a non-zero
 // mode is applied afterwards with chmod; a zero mode leaves envd's default
 // (0666 less the umask).
-func (d *Driver) WriteFile(ctx context.Context, id, path string, data io.Reader, mode fs.FileMode) error {
+//
+// A mode that keeps the file from being read by group or others (0600,
+// 0700, 0640) is never exposed under envd's default: the file is uploaded
+// into a fresh directory only the user can enter, given its mode there, and
+// then moved into place.
+func (d *Driver) WriteFile(ctx context.Context, id, p string, data io.Reader, mode fs.FileMode) error {
 	const op = "write_file"
 	if id == "" {
 		return errf(op, provider.KindInvalid, "sandbox id is empty")
 	}
-	if !strings.HasPrefix(path, "/") {
-		return errf(op, provider.KindInvalid, "path %q is not absolute", path)
+	if !strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") || hasControl(p) {
+		return errf(op, provider.KindInvalid, "path %q is not an absolute file path", p)
 	}
 	if data == nil {
 		data = strings.NewReader("")
@@ -440,12 +474,83 @@ func (d *Driver) WriteFile(ctx context.Context, id, path string, data io.Reader,
 		defer cancel()
 	}
 
+	perm := mode.Perm()
+	target, private := p, privateMode(perm)
+	var stage string
+	if private {
+		stage = path.Join(path.Dir(p), ".farstar-write-"+randomSuffix())
+		if err := d.run(ctx, op, id, writePrepareScript, stage); err != nil {
+			return err
+		}
+		defer func() {
+			if stage == "" {
+				return // moved into place
+			}
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+			defer cancel()
+			_, _ = d.exec(cctx, op, id, []string{"rm", "-rf", "--", stage}, provider.ExecOptions{})
+		}()
+		target = stage + "/file"
+	}
+
+	if err := d.upload(ctx, op, id, s, target, data); err != nil {
+		return err
+	}
+
+	switch {
+	case private:
+		if err := d.run(ctx, op, id, writeFinishScript, fmt.Sprintf("%04o", perm), target, p, stage); err != nil {
+			return err
+		}
+		stage = ""
+	case perm != 0:
+		res, err := d.exec(ctx, op, id, []string{"chmod", fmt.Sprintf("%04o", perm), p}, provider.ExecOptions{})
+		if err != nil {
+			return err
+		}
+		if res.ExitCode != 0 {
+			return errf(op, provider.KindUnavailable, "chmod %04o %s exited %d: %s", perm, p, res.ExitCode, bytes.TrimSpace(res.Stderr))
+		}
+	}
+	return nil
+}
+
+// The scripts of a private WriteFile. prepare makes the staging directory
+// (mode 0700) next to the target; finish sets the mode, moves the file into
+// place and removes the directory.
+const (
+	writePrepareScript = `mkdir -p -- "$(dirname -- "$1")" && mkdir -m 700 -- "$1"`
+	writeFinishScript  = `chmod -- "$1" "$2" && mv -f -- "$2" "$3" && rmdir -- "$4"`
+)
+
+// run runs a fixed script with sh, passing args as $1, $2, ..., and fails
+// when it exits non-zero.
+func (d *Driver) run(ctx context.Context, op, id, script string, args ...string) error {
+	argv := append([]string{"sh", "-c", script, "farstar-write"}, args...)
+	res, err := d.exec(ctx, op, id, argv, provider.ExecOptions{})
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return errf(op, provider.KindUnavailable, "write step exited %d: %s", res.ExitCode, bytes.TrimSpace(res.Stderr))
+	}
+	return nil
+}
+
+// upload streams data to envd's POST /files at target. It returns only after
+// the goroutine feeding the request has stopped reading data, so the caller
+// owns data again.
+func (d *Driver) upload(ctx context.Context, op, id string, s session, target string, data io.Reader) error {
 	// Multipart is the upload form every envd version accepts. The body is
-	// streamed through a pipe so the file is never held in memory.
+	// streamed through a pipe so the file is never held in memory. The part
+	// carries the path as its file name, like E2B's SDKs; WriteFile has
+	// already refused control characters, so it cannot break the header.
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
+	done := make(chan struct{})
 	go func() {
-		part, err := mw.CreateFormFile("file", path)
+		defer close(done)
+		part, err := mw.CreateFormFile("file", target)
 		if err == nil {
 			_, err = io.Copy(part, data)
 		}
@@ -454,11 +559,14 @@ func (d *Driver) WriteFile(ctx context.Context, id, path string, data io.Reader,
 		}
 		pw.CloseWithError(err)
 	}()
-	// Unblocks the writer goroutine if the request ends early.
-	defer pr.Close()
+	defer func() {
+		// Unblock the writer if the request ended early, then wait for it.
+		pr.CloseWithError(io.ErrClosedPipe)
+		<-done
+	}()
 
 	q := url.Values{}
-	q.Set("path", path)
+	q.Set("path", target)
 	q.Set("username", d.user)
 	req, err := d.envdRequest(ctx, http.MethodPost, id, s, "/files?"+q.Encode(), pr)
 	if err != nil {
@@ -475,15 +583,28 @@ func (d *Driver) WriteFile(ctx context.Context, id, path string, data io.Reader,
 		return d.envdHTTPFailure(ctx, op, id, resp)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBody))
+	return nil
+}
 
-	if perm := mode.Perm(); perm != 0 {
-		res, err := d.exec(ctx, op, id, []string{"chmod", fmt.Sprintf("%04o", perm), path}, provider.ExecOptions{})
-		if err != nil {
-			return err
-		}
-		if res.ExitCode != 0 {
-			return errf(op, provider.KindUnavailable, "chmod %04o %s exited %d: %s", perm, path, res.ExitCode, bytes.TrimSpace(res.Stderr))
+// privateMode reports whether perm keeps group or others from reading, so
+// the file must never exist under a more open default mode.
+func privateMode(perm fs.FileMode) bool {
+	return perm != 0 && perm&0o044 != 0o044
+}
+
+// hasControl reports whether s holds an ASCII control character.
+func hasControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
 		}
 	}
-	return nil
+	return false
+}
+
+// randomSuffix returns 16 random hex characters.
+func randomSuffix() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }

@@ -33,7 +33,11 @@ export function tokenExpiry(token: string): Date | undefined {
   if (payload === undefined) return undefined;
   try {
     const claims = parseJson(new TextDecoder().decode(base64Decode(payload)));
-    if (isObject(claims) && typeof claims.exp === "number") return new Date(claims.exp * 1000);
+    if (isObject(claims) && typeof claims.exp === "number" && Number.isFinite(claims.exp) && claims.exp > 0) {
+      const date = new Date(claims.exp * 1000);
+      // Past the range of a Date the result is Invalid Date; treat it as unknown.
+      if (!Number.isNaN(date.getTime())) return date;
+    }
   } catch {
     // Not base64: fall through.
   }
@@ -73,6 +77,10 @@ export class RelayClient {
   private readonly fetch: FetchLike;
 
   constructor(options: RelayClientOptions) {
+    if (options.sandboxId === "") throw new FarstarError("invalid_argument", "The sandbox ID is empty.");
+    if (options.token !== undefined && options.token.token === "") {
+      throw new FarstarError("invalid_argument", "The sandbox token is empty.");
+    }
     this.sandboxId = options.sandboxId;
     this.relayUrl = options.relayUrl;
     this.refresh = options.refresh;
@@ -92,9 +100,22 @@ export class RelayClient {
     return `${relay}/v1/sandboxes/${encodeURIComponent(this.sandboxId)}`;
   }
 
-  /** Returns a usable sandbox token, minting a new one first when needed and possible. */
-  async token(force = false): Promise<string> {
+  /** Whether this client can mint a new token when the current one is refused. */
+  get canRefresh(): boolean {
+    return this.refresh !== undefined;
+  }
+
+  /**
+   * Returns a usable sandbox token, minting a new one first when needed and
+   * possible. Pass the token the relay just refused as `rejected` to force a
+   * new one; when another request already replaced it, the replacement is
+   * returned without minting again, so concurrent 401s refresh only once.
+   */
+  async token(rejected?: string): Promise<string> {
     const cur = this.current;
+    if (rejected !== undefined && cur !== undefined && cur.token !== rejected) return cur.token;
+    if (rejected !== undefined && this.refreshing !== undefined) return (await this.refreshing).token;
+    const force = rejected !== undefined;
     const now = Date.now();
     const expiry = cur?.expiresAt?.getTime();
     if (!force && cur !== undefined && (expiry === undefined || expiry - now > REFRESH_LEEWAY_MS)) {
@@ -108,6 +129,7 @@ export class RelayClient {
     const refresh = this.refresh;
     this.refreshing ??= refresh()
       .then((next) => {
+        if (next.token === "") throw new FarstarError("unauthenticated", "The token refresher returned an empty token.");
         this.current = withExpiry(next);
         return next;
       })
@@ -122,8 +144,10 @@ export class RelayClient {
     let url = this.baseUrl() + path;
     if (req.query !== undefined) url += `?${new URLSearchParams(req.query).toString()}`;
 
+    let rejected: string | undefined;
     for (let attempt = 0; ; attempt++) {
-      const headers = new Headers({ Authorization: `Bearer ${await this.token(attempt > 0)}` });
+      const token = await this.token(rejected);
+      const headers = new Headers({ Authorization: `Bearer ${token}` });
       if (req.contentType !== undefined) headers.set("Content-Type", req.contentType);
       const init: RequestInit = { method, headers };
       if (req.body !== undefined) init.body = fetchBody(req.body);
@@ -144,7 +168,10 @@ export class RelayClient {
       if (res.status === 401) {
         // The relay rejects expired tokens with 401. Mint a new one and try
         // once more; without a refresher, say what actually happened.
-        if (this.refresh !== undefined && attempt === 0) continue;
+        if (this.refresh !== undefined && attempt === 0) {
+          rejected = token;
+          continue;
+        }
         const expiry = this.current?.expiresAt?.getTime();
         if (this.refresh === undefined && expiry !== undefined && expiry <= Date.now()) {
           throw new TokenExpiredError(undefined, { status: 401 });

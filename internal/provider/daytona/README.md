@@ -18,6 +18,15 @@ This is Daytona's classic API (called "v0" in Daytona's unified SDK). The newer 
 | `organization_id` | no       | Sent as `X-Daytona-Organization-ID`. API keys are already bound to one organization       |
 | `target`          | no       | Region used when `Spec.Region` is empty (`us`, `eu`, or a dedicated region). Alias: `region` |
 
+The HTTP client follows a redirect only on the same origin, so the API key and
+the organization header never go to another host. The toolbox URL the control
+API returns is used only when it is an `https` URL (plain `http` only when
+`api_url` is `http` too) without user info, query or fragment. Image references
+must be plain OCI references (`[registry[:port]/]path[:tag][@digest]`); a
+digest must be full length. Timeouts the driver applies (create, state
+changes, snapshot, exec, upload) are defaults for a context without a
+deadline; a caller's own deadline wins.
+
 ## Supported features
 
 | Contract                | Status | How                                                                                      |
@@ -26,7 +35,7 @@ This is Daytona's classic API (called "v0" in Daytona's unified SDK). The newer 
 | `Get`                   | yes    | `GET /sandbox/{id}`. A sandbox still listed as `destroyed` is not found                   |
 | `Delete`                | yes    | `DELETE /sandbox/{id}`. Missing is fine. Returns when Daytona accepts the delete          |
 | `Exec`                  | yes    | One toolbox session per call: create session, exec, delete session                        |
-| `WriteFile`             | yes    | Streamed multipart `POST /files/upload-v2`, then `POST /files/permissions` for the mode   |
+| `WriteFile`             | yes    | Streamed multipart `POST /files/upload-v2`, then `POST /files/permissions` for the mode; a private mode (0600, 0700, 0640) is staged in a 0700 folder (`POST /files/folder`) and moved into place (`POST /files/move`) |
 | `Stopper`               | yes    | `POST /sandbox/{id}/stop` and `/start`, polled to completion. Disk is kept                |
 | `Snapshotter`           | yes    | `POST /sandbox/{id}/snapshot`, polled until the snapshot is `active`. Filesystem only     |
 | `Forker`                | no     | Fork answers 422 on the container sandbox class                                           |
@@ -81,7 +90,7 @@ The wrapped error keeps the HTTP status and Daytona's message. The API key is ne
 
 These come from running Daytona in production and are encoded in the code with comments.
 
-1. **A session exec with top-level `set -e`, `exit` or `return` never returns.** Daytona evaluates the command in a long-lived session shell; changing or ending that shell hangs the call with no error. The driver never hands caller text to the session shell: the argv is quoted and passed to a child `sh -c 'exec "$@"'`. Every `Exec` also has a deadline (the context's, or 10 minutes), and the session is deleted afterwards, which kills a command that is still running.
+1. **A session exec with top-level `set -e`, `exit` or `return` never returns.** Daytona evaluates the command in a long-lived session shell; changing or ending that shell hangs the call with no error. The driver never hands caller text to the session shell: the argv is quoted and passed to a child `sh -c 'exec "$@"'`. Every `Exec` also has a deadline (the context's, or 10 minutes), and the session is deleted afterwards, which kills a command that is still running. A program name starting with `-` is refused: `exec` would read it as an option, and dash's `exec` has no `--`.
 2. **An image ENTRYPOINT without CMD hangs creates.** Daytona runs only the ENTRYPOINT and drops CMD. An entrypoint that exits (such as `tini --` relying on CMD) left creates in `creating` until Daytona's 30 minute job timeout, on some runners only. For `Spec.Image` the driver appends `ENTRYPOINT ["sleep", "infinity"]` to the build. For snapshots it cannot change the entrypoint, so a create is bounded at 10 minutes and the error for a sandbox stuck in `creating` names this cause.
 3. **Fork and pause return 422 on the container class.** `Forker` is not implemented and `Fork` / `MemorySnapshot` are false.
 4. **Snapshots drop env vars and the entrypoint.** `Snapshot` captures the filesystem only. Pass `Spec.Env` again when creating from a snapshot (the contract already does).
@@ -108,6 +117,8 @@ The unit tests run against an in-process fake built from the OpenAPI specs. The 
 - Label key and value limits. The driver's own labels are short and alphanumeric; caller labels are passed through.
 - `Snapshot` on a running container (reported to work in 14 to 23 s) and the `includeMemory: false` field on older API versions.
 - Rate-limit `Retry-After-*` headers are not read; the control plane decides when to retry.
+- The toolbox `POST /files/folder` (with `mode`), `POST /files/move` and `DELETE /files` calls a private-mode `WriteFile` uses.
+- That `start` resumes a `paused` sandbox.
 
 Run the live test with:
 

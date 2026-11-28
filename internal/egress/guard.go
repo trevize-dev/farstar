@@ -34,16 +34,27 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("100::/64"),        // discard-only
 	netip.MustParsePrefix("2001::/23"),       // IETF protocol assignments (Teredo etc.)
 	netip.MustParsePrefix("::/96"),           // IPv4-compatible (deprecated), embeds IPv4
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // IPv4-translated (SIIT), embeds IPv4
+	netip.MustParsePrefix("192.88.99.0/24"),  // 6to4 relay anycast (deprecated)
+	netip.MustParsePrefix("fec0::/10"),       // site-local (deprecated)
+	netip.MustParsePrefix("3fff::/20"),       // documentation
+	netip.MustParsePrefix("5f00::/16"),       // SRv6 SIDs
 }
+
+// maxDialAddrs bounds how many addresses of one name the guarded dialer
+// tries, so a name with many records cannot hold a request for long.
+const maxDialAddrs = 4
 
 // blockedAddr reports whether addr must not be dialed: loopback, private
 // (RFC 1918 and fc00::/7), link-local (including the 169.254.169.254
 // metadata address), multicast, unspecified and reserved ranges.
 func blockedAddr(addr netip.Addr) bool {
-	addr = addr.Unmap()
-	if !addr.IsValid() {
+	// A zone names an interface: only link-local addresses have one, and
+	// netip.Prefix.Contains never matches a zoned address.
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
+	addr = addr.Unmap()
 	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() ||
 		addr.IsMulticast() || addr.IsUnspecified() {
@@ -87,7 +98,10 @@ func (d *guardedDialer) DialContext(ctx context.Context, network, addr string) (
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
-	nd := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second, Control: guardControl}
+	// The timeout bounds the whole dial, lookup and every attempt.
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	nd := &net.Dialer{KeepAlive: 30 * time.Second, Control: guardControl}
 
 	var addrs []netip.Addr
 	if ip, err := netip.ParseAddr(host); err == nil {
@@ -112,6 +126,9 @@ func (d *guardedDialer) DialContext(ctx context.Context, network, addr string) (
 	}
 	if len(allowed) == 0 {
 		return nil, &net.OpError{Op: "dial", Net: network, Err: fmt.Errorf("%s: %w", host, ErrBlockedAddress)}
+	}
+	if len(allowed) > maxDialAddrs {
+		allowed = allowed[:maxDialAddrs]
 	}
 	var lastErr error
 	for _, a := range allowed {

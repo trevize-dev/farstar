@@ -34,8 +34,11 @@ type desktopHandler struct {
 }
 
 // registerDesktop adds the desktop routes, configured from the environment.
-func registerDesktop(mux *http.ServeMux) {
-	registerDesktopManager(mux, desktop.New(desktop.ConfigFromEnv()))
+// It returns the manager, which the caller closes to stop the desktop.
+func registerDesktop(mux *http.ServeMux) *desktop.Manager {
+	m := desktop.New(desktop.ConfigFromEnv())
+	registerDesktopManager(mux, m)
+	return m
 }
 
 func registerDesktopManager(mux *http.ServeMux, m *desktop.Manager) {
@@ -175,9 +178,41 @@ var viewerPaths = map[string]bool{
 // acts on the desktop.
 var viewerCommands = map[string]bool{"a": true, "v": true, "au": true, "kf": true, "po": true}
 
+// maxViewerCommand bounds a viewer's command, and maxViewerArgs its
+// arguments: frame ids, switches and timestamps.
+const (
+	maxViewerCommand = 128
+	maxViewerArgs    = 4
+)
+
+// viewerCommand reports whether a viewer may send msg: one of
+// viewerCommands, followed by a few numeric arguments.
 func viewerCommand(msg []byte) bool {
-	cmd, _, _ := bytes.Cut(msg, []byte(","))
-	return viewerCommands[string(cmd)]
+	if len(msg) > maxViewerCommand {
+		return false
+	}
+	parts := bytes.Split(msg, []byte(","))
+	if !viewerCommands[string(parts[0])] || len(parts)-1 > maxViewerArgs {
+		return false
+	}
+	for _, arg := range parts[1:] {
+		if !numericArg(arg) {
+			return false
+		}
+	}
+	return true
+}
+
+func numericArg(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for _, c := range b {
+		if (c < '0' || c > '9') && c != '.' && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // viewerHello marks voxl's hello message read-only, so the page hides the
@@ -201,9 +236,25 @@ func viewerHello(msg []byte) []byte {
 	return out
 }
 
-func isWebSocket(r *http.Request) bool {
-	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+// headerHasToken reports whether any of the header's comma-separated values
+// is token, ignoring case.
+func headerHasToken(h http.Header, name, token string) bool {
+	for _, v := range h.Values(name) {
+		for t := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(t), token) {
+				return true
+			}
+		}
+	}
+	return false
 }
+
+func isWebSocket(r *http.Request) bool {
+	return headerHasToken(r.Header, "Upgrade", "websocket") && headerHasToken(r.Header, "Connection", "upgrade")
+}
+
+// viewerSocketPath is voxl's socket: video out, input in.
+const viewerSocketPath = "/ws"
 
 func (d *desktopHandler) stream(w http.ResponseWriter, r *http.Request) {
 	up, err := d.m.Upstream()
@@ -217,8 +268,19 @@ func (d *desktopHandler) stream(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "this needs the desktop scope; the token only allows watching")
 			return
 		}
-		if isWebSocket(r) {
+		// A viewer's socket never reaches voxl directly, whatever its
+		// headers say, and no other request of a viewer may switch
+		// protocols through the proxy.
+		if path == viewerSocketPath {
+			if !isWebSocket(r) {
+				writeError(w, http.StatusBadRequest, "expected a WebSocket upgrade")
+				return
+			}
 			d.viewerSocket(w, r, up)
+			return
+		}
+		if r.Header.Get("Upgrade") != "" || headerHasToken(r.Header, "Connection", "upgrade") {
+			writeError(w, http.StatusForbidden, "this needs the desktop scope; the token only allows watching")
 			return
 		}
 	}
@@ -253,7 +315,9 @@ func (d *desktopHandler) viewerSocket(w http.ResponseWriter, r *http.Request, up
 	defer viewer.CloseNow()
 	viewer.SetReadLimit(64 << 10) // nothing a viewer may send is large
 
+	inputDone := make(chan struct{})
 	go func() {
+		defer close(inputDone)
 		defer cancel()
 		for {
 			typ, data, err := viewer.Read(ctx)
@@ -281,5 +345,12 @@ func (d *desktopHandler) viewerSocket(w http.ResponseWriter, r *http.Request, up
 			break
 		}
 	}
+	// The closing handshake runs while the input goroutine still reads: its
+	// Read sees the viewer's close frame and returns. Then stop it for good
+	// and wait, so nothing uses either socket after this returns.
 	_ = viewer.Close(websocket.StatusGoingAway, "")
+	cancel()
+	viewer.CloseNow()
+	server.CloseNow()
+	<-inputDone
 }

@@ -126,10 +126,12 @@ Two things to know:
 
 - `[env]` values are stored in the snapshot (and in the recipe, which is in
   your repository). Put no secret values there.
-- A Docker snapshot carries the build sandbox's environment, including its
-  egress proxy settings. A sandbox restored from it without secrets gets
-  `HTTPS_PROXY` and `https_proxy` set to empty, so it does not send its
-  traffic to a grant that is not its own; with secrets it gets its own.
+- A Docker snapshot carries the build sandbox's environment, but not the
+  values Farstar set for that sandbox: the proxy variables (with the build
+  sandbox's egress token), `FARSTAR_*` variables and secret placeholders are
+  emptied when the snapshot is taken. A sandbox restored from it without
+  secrets also gets `HTTPS_PROXY` and `https_proxy` set to empty; with
+  secrets it gets its own.
 
 ## Through the API
 

@@ -425,8 +425,8 @@ func validateToolConfig(m map[string]string) error {
 		return invalidArgument("tool_config may hold at most %d keys", maxToolConfig)
 	}
 	for k, v := range m {
-		if k == "" || len(k) > maxLabelKey || len(v) > maxToolConfigValue {
-			return invalidArgument("tool_config %q: keys are 1-%d and values 0-%d characters", k, maxLabelKey, maxToolConfigValue)
+		if k == "" || len(k) > maxLabelKey || len(v) > maxToolConfigValue || hasNUL(k) || hasNUL(v) {
+			return invalidArgument("tool_config %q: keys are 1-%d and values 0-%d characters, without NUL", k, maxLabelKey, maxToolConfigValue)
 		}
 	}
 	return nil
@@ -475,6 +475,9 @@ func (a sessionAPI) CreateSession(ctx context.Context, req *connect.Request[fars
 	// Fail on a taken name before creating anything.
 	if existing, err := s.store.session(ctx, tenant, name); err == nil && existing.EndedAt == nil {
 		return nil, alreadyExists("a session named %q exists; attach to it, end it, or pick another name", name)
+	}
+	if err := s.checkLimit(ctx, s.store.db, tenant, LimitSessions); err != nil {
+		return nil, err
 	}
 
 	out := &farstarv1.CreateSessionResponse{}

@@ -29,6 +29,7 @@ type fakeSandbox struct {
 type fakeFile struct {
 	data []byte
 	mode string
+	dir  bool
 }
 
 // injected is a canned failure for one route.
@@ -119,6 +120,9 @@ func newFake(t *testing.T) *fakeDaytona {
 	route("DELETE /toolbox/{id}/process/session/{sid}", "delete_session", f.handleDeleteSession)
 	route("POST /toolbox/{id}/files/upload-v2", "upload", f.handleUpload)
 	route("POST /toolbox/{id}/files/permissions", "chmod", f.handleChmod)
+	route("POST /toolbox/{id}/files/folder", "mkdir", f.handleFolder)
+	route("POST /toolbox/{id}/files/move", "move", f.handleMove)
+	route("DELETE /toolbox/{id}/files", "rm", f.handleRemove)
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
 	return f
@@ -477,4 +481,51 @@ func (f *fakeDaytona) handleChmod(w http.ResponseWriter, r *http.Request) {
 	file.mode = r.URL.Query().Get("mode")
 	f.files[r.PathValue("id")][p] = file
 	w.WriteHeader(http.StatusOK)
+}
+
+func (f *fakeDaytona) handleFolder(w http.ResponseWriter, r *http.Request) {
+	if !f.running(w, r) {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id, p := r.PathValue("id"), r.URL.Query().Get("path")
+	if f.files[id] == nil {
+		f.files[id] = map[string]fakeFile{}
+	}
+	f.files[id][p] = fakeFile{dir: true, mode: r.URL.Query().Get("mode")}
+	w.WriteHeader(http.StatusCreated)
+}
+
+func (f *fakeDaytona) handleMove(w http.ResponseWriter, r *http.Request) {
+	if !f.running(w, r) {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id := r.PathValue("id")
+	src, dst := r.URL.Query().Get("source"), r.URL.Query().Get("destination")
+	file, ok := f.files[id][src]
+	if !ok {
+		writeErr(w, http.StatusNotFound, "file not found")
+		return
+	}
+	delete(f.files[id], src)
+	f.files[id][dst] = file
+	w.WriteHeader(http.StatusOK)
+}
+
+func (f *fakeDaytona) handleRemove(w http.ResponseWriter, r *http.Request) {
+	if !f.running(w, r) {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id, p := r.PathValue("id"), r.URL.Query().Get("path")
+	for k := range f.files[id] {
+		if k == p || strings.HasPrefix(k, p+"/") {
+			delete(f.files[id], k)
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

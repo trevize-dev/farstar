@@ -331,6 +331,9 @@ func TestT3JSON(t *testing.T) {
 	if len(lines) != 2 {
 		t.Fatalf("stdout is not two JSON lines:\n%s", stdout.String())
 	}
+	if strings.Contains(lines[1], `"session"`) || strings.Contains(lines[1], `"detached"`) {
+		t.Errorf("the t3 exit event carries opencode-only fields: %s", lines[1])
+	}
 	done := decode[opencodeExit](t, lines[1])
 	if done.Event != "exit" || done.Branch != ready.Branch || done.Commits != 1 || !done.CommittedUncommitted || done.Deleted {
 		t.Errorf("exit = %+v", done)

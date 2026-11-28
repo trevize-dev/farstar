@@ -15,17 +15,18 @@ from ._wire import (
     Duration,
     JSONObject,
     JSONValue,
-    get_object,
     get_objects,
     get_str,
     get_timestamp,
     optional_duration_to_proto,
     optional_timestamp_to_proto,
+    require_object,
 )
 from .types import (
     Connection,
     Pool,
     Provider,
+    PublicPort,
     Resources,
     SandboxInfo,
     Secret,
@@ -38,6 +39,7 @@ from .types import (
     header_format_to_proto,
     pool_from_json,
     provider_from_json,
+    public_port_from_json,
     resources_to_json,
     sandbox_info_from_json,
     secret_from_json,
@@ -53,6 +55,7 @@ SECRET_SERVICE = "farstar.v1.SecretService"
 SECRET_STORE_SERVICE = "farstar.v1.SecretStoreService"
 POOL_SERVICE = "farstar.v1.PoolService"
 USAGE_SERVICE = "farstar.v1.UsageService"
+PUBLIC_PORT_SERVICE = "farstar.v1.PublicPortService"
 
 
 def _compact(fields: Mapping[str, JSONValue]) -> Dict[str, JSONValue]:
@@ -116,7 +119,7 @@ class CreateSandboxRequest:
 @dataclass(frozen=True)
 class CreateSandboxResponse:
     sandbox: SandboxInfo
-    token: str = ""
+    token: str = field(default="", repr=False)
     token_expires_at: Optional[datetime] = None
 
     @staticmethod
@@ -196,11 +199,11 @@ class CreateSnapshotRequest:
 
 def sandbox_from_response(obj: JSONObject) -> SandboxInfo:
     """Decodes the ``sandbox`` field of a Create/Get/Stop/Start response."""
-    return sandbox_info_from_json(get_object(obj, "sandbox") or {})
+    return sandbox_info_from_json(require_object(obj, "sandbox"))
 
 
 def snapshot_from_response(obj: JSONObject) -> Snapshot:
-    return snapshot_from_json(get_object(obj, "snapshot") or {})
+    return snapshot_from_json(require_object(obj, "snapshot"))
 
 
 def snapshots_from_response(obj: JSONObject) -> List[Snapshot]:
@@ -214,7 +217,7 @@ def snapshots_from_response(obj: JSONObject) -> List[Snapshot]:
 class CreateConnectionRequest:
     name: str
     provider: str
-    credentials: Mapping[str, str] = field(default_factory=dict)
+    credentials: Mapping[str, str] = field(default_factory=dict, repr=False)
     priority: int = 0
 
     def to_json(self) -> Dict[str, JSONValue]:
@@ -233,7 +236,7 @@ class UpdateConnectionRequest:
     id: str
     #: None leaves the priority unchanged; 0 is a real value and is sent.
     priority: Optional[int] = None
-    credentials: Mapping[str, str] = field(default_factory=dict)
+    credentials: Mapping[str, str] = field(default_factory=dict, repr=False)
 
     def to_json(self) -> Dict[str, JSONValue]:
         out = _compact({"id": self.id, "credentials": dict(self.credentials)})
@@ -254,7 +257,7 @@ class TestConnectionRequest:
 
 
 def connection_from_response(obj: JSONObject) -> Connection:
-    return connection_from_json(get_object(obj, "connection") or {})
+    return connection_from_json(require_object(obj, "connection"))
 
 
 def connections_from_response(obj: JSONObject) -> List[Connection]:
@@ -369,7 +372,7 @@ class TestSecretStoreRequest:
 
 
 def secret_store_from_response(obj: JSONObject) -> SecretStore:
-    return secret_store_from_json(get_object(obj, "store") or {})
+    return secret_store_from_json(require_object(obj, "store"))
 
 
 def secret_stores_from_response(obj: JSONObject) -> List[SecretStore]:
@@ -387,7 +390,7 @@ class NameRequest:
 
 
 def secret_from_response(obj: JSONObject) -> Secret:
-    return secret_from_json(get_object(obj, "secret") or {})
+    return secret_from_json(require_object(obj, "secret"))
 
 
 def secrets_from_response(obj: JSONObject) -> List[Secret]:
@@ -422,7 +425,7 @@ class PutPoolRequest:
 
 
 def pool_from_response(obj: JSONObject) -> Pool:
-    return pool_from_json(get_object(obj, "pool") or {})
+    return pool_from_json(require_object(obj, "pool"))
 
 
 def pools_from_response(obj: JSONObject) -> List[Pool]:
@@ -449,3 +452,29 @@ class GetUsageRequest:
 
 def usage_from_response(obj: JSONObject) -> Usage:
     return usage_from_json(obj)
+
+
+# -- public ports ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PublicPortRequest:
+    """PublishPort and UnpublishPort requests."""
+
+    sandbox_id: str
+    port: int
+
+    def to_json(self) -> Dict[str, JSONValue]:
+        if isinstance(self.port, bool) or not isinstance(self.port, int):
+            raise ValueError(f"port must be 1-65535, got {self.port!r}")
+        if not 1 <= self.port <= 65535:
+            raise ValueError(f"port must be 1-65535, got {self.port!r}")
+        return {"sandboxId": self.sandbox_id, "port": self.port}
+
+
+def public_port_from_response(obj: JSONObject) -> PublicPort:
+    return public_port_from_json(require_object(obj, "publicPort"))
+
+
+def public_ports_from_response(obj: JSONObject) -> List[PublicPort]:
+    return [public_port_from_json(p) for p in get_objects(obj, "publicPorts")]
