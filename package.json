@@ -1,0 +1,8 @@
+{
+  "name": "farstar-workspace",
+  "private": true,
+  "license": "Apache-2.0",
+  "author": "Eelco Wiersma",
+  "type": "module",
+  "workspaces": ["sdk/typescript", "infra"]
+}

@@ -1,0 +1,12 @@
+apiVersion: v2
+name: farstar
+description: Farstar control plane, relay and egress proxy - the session layer for any sandbox
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.25.0-0"
+home: https://farstar.sh
+keywords:
+  - sandbox
+  - agents
+  - relay

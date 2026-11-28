@@ -1,0 +1,2 @@
+# The repository ignores `.env.*`; the example must be tracked.
+!.env.example

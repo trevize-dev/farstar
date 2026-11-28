@@ -1,0 +1,1022 @@
+// The Farstar control-plane API.
+//
+// Served with ConnectRPC, so every method is also a plain HTTP POST with a
+// JSON body: POST /farstar.v1.SandboxService/CreateSandbox. Authenticate with
+// "Authorization: Bearer <api key>".
+//
+// The control plane manages sandbox lifecycle. Everything that happens inside
+// a running sandbox (commands, files, terminals, ports, previews) goes to the
+// relay instead, using the sandbox token returned by CreateSandbox.
+syntax = "proto3";
+
+package farstar.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "farstar.sh/farstar/gen/farstar/v1;farstarv1";
+
+// ---------------------------------------------------------------------------
+// Sandboxes
+// ---------------------------------------------------------------------------
+
+service SandboxService {
+  // Creates a sandbox on the first provider connection that accepts it.
+  rpc CreateSandbox(CreateSandboxRequest) returns (CreateSandboxResponse);
+  rpc GetSandbox(GetSandboxRequest) returns (GetSandboxResponse);
+  rpc ListSandboxes(ListSandboxesRequest) returns (ListSandboxesResponse);
+  // Deletes the sandbox at the provider. Deleting twice is not an error.
+  rpc DeleteSandbox(DeleteSandboxRequest) returns (DeleteSandboxResponse);
+  // Stops a sandbox, keeping its disk. Fails with FAILED_PRECONDITION when
+  // the provider cannot stop sandboxes.
+  rpc StopSandbox(StopSandboxRequest) returns (StopSandboxResponse);
+  rpc StartSandbox(StartSandboxRequest) returns (StartSandboxResponse);
+  // Mints a sandbox token, for example a ports-only token for a preview link.
+  rpc CreateSandboxToken(CreateSandboxTokenRequest) returns (CreateSandboxTokenResponse);
+
+  // Snapshots a sandbox. A snapshot can only be restored on the connection
+  // it was taken on.
+  rpc CreateSnapshot(CreateSnapshotRequest) returns (CreateSnapshotResponse);
+  rpc ListSnapshots(ListSnapshotsRequest) returns (ListSnapshotsResponse);
+  rpc DeleteSnapshot(DeleteSnapshotRequest) returns (DeleteSnapshotResponse);
+}
+
+enum SandboxState {
+  SANDBOX_STATE_UNSPECIFIED = 0;
+  // Accepted; no provider sandbox exists yet.
+  SANDBOX_STATE_PENDING = 1;
+  // The provider sandbox exists and the agent is being installed.
+  SANDBOX_STATE_PROVISIONING = 2;
+  // The agent is connected to the relay.
+  SANDBOX_STATE_RUNNING = 3;
+  SANDBOX_STATE_STOPPED = 4;
+  // Creation failed on every placement candidate, or the sandbox was lost.
+  SANDBOX_STATE_FAILED = 5;
+  SANDBOX_STATE_DELETED = 6;
+}
+
+message Resources {
+  // CPU cores; fractional values are allowed where the provider supports it.
+  double cpu = 1;
+  int32 memory_mb = 2;
+  int32 disk_gb = 3;
+  // GPU type; only honoured on connections with the gpu capability.
+  string gpu = 4;
+}
+
+message Sandbox {
+  string id = 1;
+  SandboxState state = 2;
+  // The connection the sandbox was placed on. A sandbox never moves.
+  string connection_id = 3;
+  string provider = 4;
+  string provider_sandbox_id = 5;
+  string image = 6;
+  string region = 7;
+  Resources resources = 8;
+  map<string, string> labels = 9;
+  google.protobuf.Timestamp created_at = 10;
+  // When the sandbox is deleted automatically; unset means never.
+  google.protobuf.Timestamp expires_at = 11;
+  // Base URL of the relay serving this sandbox.
+  string relay_url = 12;
+  // Host suffix for previews: port P is at https://P-<id>.<preview_domain>.
+  string preview_domain = 13;
+  // Why the sandbox is FAILED.
+  string error = 14;
+  // Every placement attempt made while creating, in order.
+  repeated PlacementAttempt attempts = 15;
+  // Name of the warm pool this sandbox came from, if any.
+  string pool = 16;
+  // "https" or "http": the scheme preview URLs are served on.
+  string preview_scheme = 17;
+  // Hosts reachable through the egress proxy without a secret.
+  repeated string allowed_hosts = 18;
+}
+
+message PlacementAttempt {
+  string connection_id = 1;
+  string provider = 2;
+  // Empty when the attempt succeeded.
+  string error = 3;
+  // The provider error kind, such as "capacity" or "rate_limited".
+  string error_kind = 4;
+  google.protobuf.Duration duration = 5;
+}
+
+message CreateSandboxRequest {
+  // OCI image, or a provider template name on providers without custom
+  // images. Ignored when snapshot_id is set.
+  string image = 1;
+  string snapshot_id = 2;
+  Resources resources = 3;
+  map<string, string> env = 4;
+  map<string, string> labels = 5;
+  // Connections to try, in order. Empty uses every connection of the tenant
+  // ordered by priority. Creation fails over to the next one on capacity,
+  // rate-limit, availability and credential errors.
+  repeated string connections = 6;
+  string region = 7;
+  // Makes the call safe to retry: the same key returns the same sandbox.
+  string idempotency_key = 8;
+  // Delete the sandbox this long after creation. Zero means no expiry.
+  google.protobuf.Duration lifetime = 9;
+  // Ask the provider to stop the sandbox after this much idle time.
+  google.protobuf.Duration auto_stop_after = 10;
+  // Names of secrets the sandbox may use through the egress proxy.
+  repeated string secrets = 11;
+  // Take a pre-warmed sandbox from this pool when one is ready. image,
+  // resources and region then come from the pool.
+  string pool = 12;
+  // Return as soon as the sandbox is accepted instead of waiting for it to
+  // be RUNNING.
+  bool no_wait = 13;
+  // Extra hosts the sandbox may reach through the egress proxy without any
+  // secret being sent to them, such as "registry.npmjs.org" or
+  // "*.example.com". Only meaningful together with secrets: a sandbox with
+  // secrets can otherwise reach only its secrets' hosts over HTTPS.
+  repeated string allowed_hosts = 14;
+}
+
+message CreateSandboxResponse {
+  Sandbox sandbox = 1;
+  // A sandbox token with the exec, files and ports scopes, for the relay.
+  string token = 2;
+  google.protobuf.Timestamp token_expires_at = 3;
+}
+
+message GetSandboxRequest {
+  string id = 1;
+}
+
+message GetSandboxResponse {
+  Sandbox sandbox = 1;
+}
+
+message ListSandboxesRequest {
+  // Only sandboxes carrying all of these labels.
+  map<string, string> labels = 1;
+  // Include DELETED and FAILED sandboxes.
+  bool include_terminated = 2;
+  int32 page_size = 3;
+  string page_token = 4;
+}
+
+message ListSandboxesResponse {
+  repeated Sandbox sandboxes = 1;
+  string next_page_token = 2;
+}
+
+message DeleteSandboxRequest {
+  string id = 1;
+}
+
+message DeleteSandboxResponse {}
+
+message StopSandboxRequest {
+  string id = 1;
+}
+
+message StopSandboxResponse {
+  Sandbox sandbox = 1;
+}
+
+message StartSandboxRequest {
+  string id = 1;
+}
+
+message StartSandboxResponse {
+  Sandbox sandbox = 1;
+}
+
+message CreateSandboxTokenRequest {
+  string sandbox_id = 1;
+  // Any of "exec", "files", "ports".
+  repeated string scopes = 2;
+  // Defaults to one hour; capped by the server.
+  google.protobuf.Duration ttl = 3;
+}
+
+message CreateSandboxTokenResponse {
+  string token = 1;
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+message Snapshot {
+  string id = 1;
+  string name = 2;
+  string sandbox_id = 3;
+  string connection_id = 4;
+  string provider = 5;
+  // True when the snapshot includes process memory, not only disk.
+  bool includes_memory = 6;
+  google.protobuf.Timestamp created_at = 7;
+}
+
+message CreateSnapshotRequest {
+  string sandbox_id = 1;
+  string name = 2;
+}
+
+message CreateSnapshotResponse {
+  Snapshot snapshot = 1;
+}
+
+message ListSnapshotsRequest {}
+
+message ListSnapshotsResponse {
+  repeated Snapshot snapshots = 1;
+}
+
+message DeleteSnapshotRequest {
+  string id = 1;
+}
+
+message DeleteSnapshotResponse {}
+
+// ---------------------------------------------------------------------------
+// Provider connections
+// ---------------------------------------------------------------------------
+
+// A connection is one account at one sandbox provider, with your own
+// credentials.
+service ConnectionService {
+  rpc ListProviders(ListProvidersRequest) returns (ListProvidersResponse);
+  rpc CreateConnection(CreateConnectionRequest) returns (CreateConnectionResponse);
+  rpc ListConnections(ListConnectionsRequest) returns (ListConnectionsResponse);
+  rpc UpdateConnection(UpdateConnectionRequest) returns (UpdateConnectionResponse);
+  rpc DeleteConnection(DeleteConnectionRequest) returns (DeleteConnectionResponse);
+  // Runs the conformance probe against the connection: create, exec, file
+  // round trip, agent connect, delete.
+  rpc TestConnection(TestConnectionRequest) returns (TestConnectionResponse);
+}
+
+message Capabilities {
+  bool custom_image = 1;
+  bool stop = 2;
+  bool snapshot = 3;
+  bool memory_snapshot = 4;
+  bool fork = 5;
+  bool native_egress_policy = 6;
+  bool gpu = 7;
+  // Zero means unlimited.
+  google.protobuf.Duration max_lifetime = 8;
+  repeated string regions = 9;
+}
+
+message Provider {
+  string name = 1;
+  // Credential keys the provider reads, such as "api_key".
+  repeated string credential_keys = 2;
+}
+
+enum ConnectionHealth {
+  CONNECTION_HEALTH_UNSPECIFIED = 0;
+  CONNECTION_HEALTH_HEALTHY = 1;
+  // Recent creates failed; the connection is skipped during placement until
+  // a trial create succeeds.
+  CONNECTION_HEALTH_UNHEALTHY = 2;
+}
+
+message Connection {
+  string id = 1;
+  // Unique per tenant; usable wherever a connection ID is accepted.
+  string name = 2;
+  string provider = 3;
+  // Lower numbers are tried first during placement.
+  int32 priority = 4;
+  Capabilities capabilities = 5;
+  ConnectionHealth health = 6;
+  google.protobuf.Timestamp created_at = 7;
+}
+
+message ListProvidersRequest {}
+
+message ListProvidersResponse {
+  repeated Provider providers = 1;
+}
+
+message CreateConnectionRequest {
+  string name = 1;
+  string provider = 2;
+  // Stored encrypted and never returned.
+  map<string, string> credentials = 3;
+  int32 priority = 4;
+}
+
+message CreateConnectionResponse {
+  Connection connection = 1;
+}
+
+message ListConnectionsRequest {}
+
+message ListConnectionsResponse {
+  repeated Connection connections = 1;
+}
+
+message UpdateConnectionRequest {
+  string id = 1;
+  // Unset fields are left unchanged.
+  optional int32 priority = 2;
+  // Replaces the stored credentials when non-empty.
+  map<string, string> credentials = 3;
+}
+
+message UpdateConnectionResponse {
+  Connection connection = 1;
+}
+
+message DeleteConnectionRequest {
+  string id = 1;
+}
+
+message DeleteConnectionResponse {}
+
+message TestConnectionRequest {
+  string id = 1;
+  // Image to test with; a small default is used when empty.
+  string image = 2;
+}
+
+message ProbeStep {
+  string name = 1;
+  bool ok = 2;
+  string error = 3;
+  google.protobuf.Duration duration = 4;
+}
+
+message TestConnectionResponse {
+  bool ok = 1;
+  repeated ProbeStep steps = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Secrets
+// ---------------------------------------------------------------------------
+
+// Secrets are injected by the egress proxy and never enter a sandbox. The
+// sandbox holds a placeholder; the proxy swaps it for the real value on
+// requests to the secret's allowed hosts.
+service SecretService {
+  // Creates a secret, or replaces it. A new inline value becomes a new
+  // version; the placeholder never changes, so running sandboxes use the
+  // new value at their next request.
+  rpc PutSecret(PutSecretRequest) returns (PutSecretResponse);
+  rpc ListSecrets(ListSecretsRequest) returns (ListSecretsResponse);
+  rpc DeleteSecret(DeleteSecretRequest) returns (DeleteSecretResponse);
+  // Lists the retained versions of an inline secret, newest first. Values
+  // are never returned.
+  rpc ListSecretVersions(ListSecretVersionsRequest) returns (ListSecretVersionsResponse);
+  // Makes the value of an earlier version current again, as a new version.
+  rpc RollbackSecret(RollbackSecretRequest) returns (RollbackSecretResponse);
+  // Deletes one retained version. The current version cannot be deleted.
+  rpc DeleteSecretVersion(DeleteSecretVersionRequest) returns (DeleteSecretVersionResponse);
+}
+
+// Where the header rule puts the secret.
+enum HeaderFormat {
+  HEADER_FORMAT_UNSPECIFIED = 0;
+  // "<header>: Bearer <secret>"; needs the Authorization header.
+  HEADER_FORMAT_BEARER = 1;
+  // "<header>: Basic <secret>", or inside a Basic credential's decoded
+  // user:password; needs the Authorization header.
+  HEADER_FORMAT_BASIC = 2;
+  // "<header>: <secret>", the whole value.
+  HEADER_FORMAT_RAW = 3;
+}
+
+// A value kept in an external secret store instead of in Farstar. It is
+// read when the egress proxy needs it and cached in memory only.
+message SecretReference {
+  // Name of a secret store of the tenant.
+  string store = 1;
+  // Path of the secret in the store, such as "app/github".
+  string path = 2;
+  // Field of the secret that holds the value.
+  string key = 3;
+  // Pins a version of the store's secret; 0 follows the latest.
+  int32 version = 4;
+}
+
+message Secret {
+  string name = 1;
+  // Hosts the secret may be sent to, such as "api.github.com" or
+  // "*.example.com".
+  repeated string hosts = 2;
+  // Environment variable set in the sandbox to the placeholder value.
+  string env = 3;
+  // The placeholder the sandbox sees in place of the value.
+  string placeholder = 4;
+  google.protobuf.Timestamp updated_at = 5;
+  string description = 6;
+  // Optional header rule. When header_format is set, the placeholder is
+  // only replaced in header_name in that form and refused anywhere else.
+  // Without one it is replaced in any request header.
+  string header_name = 7;
+  HeaderFormat header_format = 8;
+  // Current version of an inline value; versions only increase.
+  int32 version = 9;
+  // Set for a secret whose value lives in a secret store.
+  SecretReference reference = 10;
+}
+
+message PutSecretRequest {
+  string name = 1;
+  // Stored encrypted and never returned. Exactly one of value and
+  // reference is required.
+  string value = 2;
+  repeated string hosts = 3;
+  string env = 4;
+  string description = 5;
+  string header_name = 6;
+  HeaderFormat header_format = 7;
+  SecretReference reference = 8;
+}
+
+message PutSecretResponse {
+  Secret secret = 1;
+}
+
+message ListSecretsRequest {}
+
+message ListSecretsResponse {
+  repeated Secret secrets = 1;
+}
+
+message DeleteSecretRequest {
+  string name = 1;
+}
+
+message DeleteSecretResponse {}
+
+message SecretVersion {
+  int32 version = 1;
+  google.protobuf.Timestamp created_at = 2;
+  bool current = 3;
+}
+
+message ListSecretVersionsRequest {
+  string name = 1;
+}
+
+message ListSecretVersionsResponse {
+  repeated SecretVersion versions = 1;
+}
+
+message RollbackSecretRequest {
+  string name = 1;
+  int32 version = 2;
+}
+
+message RollbackSecretResponse {
+  Secret secret = 1;
+}
+
+message DeleteSecretVersionRequest {
+  string name = 1;
+  int32 version = 2;
+}
+
+message DeleteSecretVersionResponse {}
+
+// ---------------------------------------------------------------------------
+// Secret stores
+// ---------------------------------------------------------------------------
+
+// A secret store is an external system holding secret values, such as
+// HashiCorp Vault. Secrets refer to it with a SecretReference.
+service SecretStoreService {
+  // Creates or replaces a store.
+  rpc PutSecretStore(PutSecretStoreRequest) returns (PutSecretStoreResponse);
+  rpc ListSecretStores(ListSecretStoresRequest) returns (ListSecretStoresResponse);
+  // Fails while secrets still refer to the store.
+  rpc DeleteSecretStore(DeleteSecretStoreRequest) returns (DeleteSecretStoreResponse);
+  // Checks that the store is reachable and accepts the credentials, and,
+  // when a path and key are given, that the value can be read. No value
+  // is ever returned.
+  rpc TestSecretStore(TestSecretStoreRequest) returns (TestSecretStoreResponse);
+}
+
+// HashiCorp Vault, KV secrets engine version 2.
+message VaultStoreConfig {
+  // Such as "https://vault.example.com:8200".
+  string address = 1;
+  // KV v2 mount path; "secret" when empty.
+  string mount = 2;
+  // Vault Enterprise namespace.
+  string namespace = 3;
+  // PEM bundle trusted for Vault's certificate, besides the system roots.
+  string ca_cert = 4;
+  // "token" or "approle".
+  string auth_method = 5;
+  // AppRole auth mount; "approle" when empty.
+  string approle_mount = 6;
+}
+
+// Stored encrypted and never returned.
+message VaultCredentials {
+  // For auth_method "token".
+  string token = 1;
+  // For auth_method "approle".
+  string role_id = 2;
+  string secret_id = 3;
+}
+
+message SecretStore {
+  string name = 1;
+  // "vault".
+  string kind = 2;
+  oneof config {
+    VaultStoreConfig vault = 3;
+  }
+  // How long a value read from the store is cached in memory; 0 is the
+  // server default of 60 seconds. This bounds how long a change in the
+  // store takes to reach running sandboxes.
+  google.protobuf.Duration cache_ttl = 4;
+  google.protobuf.Timestamp created_at = 5;
+  google.protobuf.Timestamp updated_at = 6;
+}
+
+message PutSecretStoreRequest {
+  string name = 1;
+  oneof config {
+    VaultStoreConfig vault = 2;
+  }
+  // Required when creating a store; when replacing one, the stored
+  // credentials are kept if this is unset.
+  oneof credentials {
+    VaultCredentials vault_credentials = 3;
+  }
+  google.protobuf.Duration cache_ttl = 4;
+}
+
+message PutSecretStoreResponse {
+  SecretStore store = 1;
+}
+
+message ListSecretStoresRequest {}
+
+message ListSecretStoresResponse {
+  repeated SecretStore stores = 1;
+}
+
+message DeleteSecretStoreRequest {
+  string name = 1;
+}
+
+message DeleteSecretStoreResponse {}
+
+message TestSecretStoreRequest {
+  string name = 1;
+  // Optional: also read this value (it is discarded).
+  string path = 2;
+  string key = 3;
+}
+
+message TestSecretStoreResponse {
+  bool ok = 1;
+  // A short reason when ok is false. It never contains the store's answer.
+  string error = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Warm pools
+// ---------------------------------------------------------------------------
+
+// A pool keeps sandboxes created ahead of time so CreateSandbox can hand one
+// out immediately.
+service PoolService {
+  // Creates or replaces a pool.
+  rpc PutPool(PutPoolRequest) returns (PutPoolResponse);
+  rpc ListPools(ListPoolsRequest) returns (ListPoolsResponse);
+  rpc DeletePool(DeletePoolRequest) returns (DeletePoolResponse);
+}
+
+message Pool {
+  string name = 1;
+  string connection_id = 2;
+  string image = 3;
+  Resources resources = 4;
+  string region = 5;
+  // How many ready sandboxes to keep.
+  int32 size = 6;
+  // How many are ready now.
+  int32 ready = 7;
+  // Replace pooled sandboxes older than this, so they do not go stale or hit
+  // the provider's lifetime cap. Zero uses a provider-aware default.
+  google.protobuf.Duration max_age = 8;
+}
+
+message PutPoolRequest {
+  string name = 1;
+  string connection = 2;
+  string image = 3;
+  Resources resources = 4;
+  string region = 5;
+  int32 size = 6;
+  google.protobuf.Duration max_age = 7;
+}
+
+message PutPoolResponse {
+  Pool pool = 1;
+}
+
+message ListPoolsRequest {}
+
+message ListPoolsResponse {
+  repeated Pool pools = 1;
+}
+
+message DeletePoolRequest {
+  string name = 1;
+}
+
+message DeletePoolResponse {}
+
+// ---------------------------------------------------------------------------
+// Usage
+// ---------------------------------------------------------------------------
+
+// Usage reports how much sandbox time a tenant consumed.
+service UsageService {
+  rpc GetUsage(GetUsageRequest) returns (GetUsageResponse);
+}
+
+message GetUsageRequest {
+  // Start of the period, inclusive. Defaults to 30 days before end.
+  google.protobuf.Timestamp start = 1;
+  // End of the period, exclusive. Defaults to now.
+  google.protobuf.Timestamp end = 2;
+}
+
+message ConnectionUsage {
+  string connection_id = 1;
+  string provider = 2;
+  // Seconds sandboxes on this connection spent started within the period.
+  int64 sandbox_seconds = 3;
+  // Sandboxes that were started at any point within the period.
+  int32 sandboxes = 4;
+}
+
+message GetUsageResponse {
+  google.protobuf.Timestamp start = 1;
+  google.protobuf.Timestamp end = 2;
+  int64 sandbox_seconds = 3;
+  int32 sandboxes = 4;
+  repeated ConnectionUsage connections = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+// A session is a named, long-lived unit of work in a sandbox that a person
+// starts, leaves and comes back to, from any client. It records the sandbox,
+// the checkout directory and branch in it, the tool that runs there and
+// where the work came from. The session owns its sandbox: ending the session
+// deletes it.
+//
+// Sessions are tool-neutral. Whatever a tool's client needs to reattach (a
+// port, a supervised process name, a version) goes in tool_config, which the
+// control plane stores and returns but does not interpret.
+//
+// A session with auto_stop_after set has its sandbox stopped when the
+// sandbox's agent has reported nothing going on for that long: no command,
+// terminal, port forward or desktop stream, no keep-alive hold, and no
+// supervised process that reports itself busy (see docs/sessions.md). It is
+// started again by ResumeSession. Nothing is ever deleted for being idle.
+service SessionService {
+  // Creates a session on an existing sandbox (sandbox_id), or creates the
+  // sandbox too (sandbox).
+  rpc CreateSession(CreateSessionRequest) returns (CreateSessionResponse);
+  rpc GetSession(GetSessionRequest) returns (GetSessionResponse);
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
+  // Changes what a client records about the session as it goes.
+  rpc UpdateSession(UpdateSessionRequest) returns (UpdateSessionResponse);
+  // Starts the session's sandbox when it is stopped and returns once its
+  // agent is connected, with a sandbox token. Resuming a running session
+  // only returns a token.
+  rpc ResumeSession(ResumeSessionRequest) returns (ResumeSessionResponse);
+  // Ends the session and deletes its sandbox, unless keep_sandbox is set.
+  // Ending twice is not an error.
+  rpc EndSession(EndSessionRequest) returns (EndSessionResponse);
+}
+
+enum SessionState {
+  SESSION_STATE_UNSPECIFIED = 0;
+  // The sandbox is being created or started.
+  SESSION_STATE_STARTING = 1;
+  SESSION_STATE_RUNNING = 2;
+  // The sandbox is stopped, by its owner or for being idle; ResumeSession
+  // starts it.
+  SESSION_STATE_STOPPED = 3;
+  // The sandbox failed or was deleted without ending the session.
+  SESSION_STATE_LOST = 4;
+  SESSION_STATE_ENDED = 5;
+}
+
+// Where a session's work came from.
+message SessionSource {
+  // Identity of the repository, the same on every clone: the normalized
+  // URL of its origin remote ("github.com/acme/app"), or "root:<sha>" of
+  // its first commit when it has no remote. Sessions and environments of
+  // one repository match on it.
+  string repo = 1;
+  // Absolute path of the local checkout the work was sent from, on host.
+  string repo_path = 2;
+  // Name of the machine the work was sent from.
+  string host = 3;
+  // The local branch and commit that were sent.
+  string base_branch = 4;
+  string base_commit = 5;
+}
+
+// What the sandbox's agent last reported about activity.
+message SessionActivity {
+  // Something is going on in the sandbox now.
+  bool busy = 1;
+  // What keeps it busy, such as "exec", "terminal", "port-forward",
+  // "desktop", "hold:NAME" or "process:NAME".
+  repeated string reasons = 2;
+  // The last time anything was going on.
+  google.protobuf.Timestamp last_active_at = 3;
+  // When the agent was last asked.
+  google.protobuf.Timestamp checked_at = 4;
+}
+
+message Session {
+  string id = 1;
+  // Unique per tenant among sessions that have not ended.
+  string name = 2;
+  SessionState state = 3;
+  string sandbox_id = 4;
+  // The tool that runs in the session, such as "opencode" or "t3code".
+  string tool = 5;
+  // Free-form settings of the tool, kept for the tool's clients.
+  map<string, string> tool_config = 6;
+  SessionSource source = 7;
+  // The checkout inside the sandbox and its branch.
+  string directory = 8;
+  string branch = 9;
+  // The environment the session was started from, if any.
+  string environment = 10;
+  // Stop the sandbox after this much idle time. Zero means never.
+  google.protobuf.Duration auto_stop_after = 11;
+  SessionActivity activity = 12;
+  // Why the sandbox is stopped: "idle" or "user".
+  string stop_reason = 13;
+  // False when the sandbox's provider cannot stop sandboxes: an idle
+  // session is then left running, and keeps costing money.
+  bool can_stop = 14;
+  string connection_id = 15;
+  string provider = 16;
+  google.protobuf.Timestamp created_at = 17;
+  google.protobuf.Timestamp updated_at = 18;
+  google.protobuf.Timestamp ended_at = 19;
+  // The sandbox's current state.
+  SandboxState sandbox_state = 20;
+}
+
+message CreateSessionRequest {
+  // 1-63 characters of a-z, A-Z, 0-9, '.', '_' or '-'. Generated when empty.
+  string name = 1;
+  // Use this existing sandbox. Exactly one of sandbox_id and sandbox.
+  string sandbox_id = 2;
+  // Create the sandbox with this request.
+  CreateSandboxRequest sandbox = 3;
+  string tool = 4;
+  map<string, string> tool_config = 5;
+  SessionSource source = 6;
+  string directory = 7;
+  string branch = 8;
+  string environment = 9;
+  // Unset means 30 minutes; zero means never.
+  google.protobuf.Duration auto_stop_after = 10;
+}
+
+message CreateSessionResponse {
+  Session session = 1;
+  // Set when the call created the sandbox, as in CreateSandboxResponse.
+  Sandbox created_sandbox = 2;
+  string token = 3;
+  google.protobuf.Timestamp token_expires_at = 4;
+}
+
+message GetSessionRequest {
+  // A session ID or the name of a session that has not ended.
+  string id = 1;
+}
+
+message GetSessionResponse {
+  Session session = 1;
+}
+
+message ListSessionsRequest {
+  // Include ended sessions.
+  bool include_ended = 1;
+  // Only sessions of this repository (SessionSource.repo).
+  string repo = 2;
+  // Only sessions of this tool.
+  string tool = 3;
+}
+
+message ListSessionsResponse {
+  repeated Session sessions = 1;
+}
+
+message UpdateSessionRequest {
+  // A session ID or name.
+  string id = 1;
+  // Merged into the stored tool_config; an empty value removes the key.
+  map<string, string> tool_config = 2;
+  optional string branch = 3;
+  optional string directory = 4;
+  // Replaces auto_stop_after when set; zero means never.
+  google.protobuf.Duration auto_stop_after = 5;
+  // Replaces the source's base commit, for example after the work was
+  // brought back and the checkout was updated.
+  optional string base_commit = 6;
+}
+
+message UpdateSessionResponse {
+  Session session = 1;
+}
+
+message ResumeSessionRequest {
+  string id = 1;
+}
+
+message ResumeSessionResponse {
+  Session session = 1;
+  // A sandbox token with the exec, files and ports scopes.
+  string token = 2;
+  google.protobuf.Timestamp token_expires_at = 3;
+  // True when this call started a stopped sandbox.
+  bool started = 4;
+}
+
+message EndSessionRequest {
+  string id = 1;
+  // End the session but leave the sandbox alone.
+  bool keep_sandbox = 2;
+}
+
+message EndSessionResponse {
+  Session session = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Environments
+// ---------------------------------------------------------------------------
+
+// An environment is a reusable starting point for one repository: a
+// snapshot of a sandbox that has the repository's dependencies and tools
+// installed, and the recipe that produced it. Like every snapshot, it can
+// only be restored on the connection (and so the provider) it was built on.
+//
+// Clients build environments (see docs/environments.md) and record them
+// here. A recipe holds no secret values: secrets reach the build only as
+// placeholders, so a snapshot cannot contain one.
+service EnvironmentService {
+  // Records an environment, replacing one with the same name. The snapshot
+  // the replaced record pointed at is deleted.
+  rpc PutEnvironment(PutEnvironmentRequest) returns (PutEnvironmentResponse);
+  rpc GetEnvironment(GetEnvironmentRequest) returns (GetEnvironmentResponse);
+  rpc ListEnvironments(ListEnvironmentsRequest) returns (ListEnvironmentsResponse);
+  // Deletes the environment and its snapshot.
+  rpc DeleteEnvironment(DeleteEnvironmentRequest) returns (DeleteEnvironmentResponse);
+}
+
+message Environment {
+  string id = 1;
+  // Unique per tenant.
+  string name = 2;
+  // The repository it is for, as in SessionSource.repo.
+  string repo = 3;
+  string snapshot_id = 4;
+  // Where the snapshot lives: it can only be restored there.
+  string connection_id = 5;
+  string provider = 6;
+  // The recipe file as it was built, its path in the repository and its
+  // SHA-256. A different hash of the local file means the environment is
+  // stale.
+  string recipe = 7;
+  string recipe_path = 8;
+  string recipe_hash = 9;
+  // The image the build started from.
+  string image = 10;
+  // The commit the build ran on.
+  string base_commit = 11;
+  // Tools installed by the build and their versions, such as
+  // {"opencode": "2.4.1"}.
+  map<string, string> tools = 12;
+  repeated int32 ports = 13;
+  // The recipe's default for sessions started from it. Zero means unset.
+  google.protobuf.Duration auto_stop_after = 14;
+  // The directory the repository was checked out at during the build.
+  string directory = 15;
+  google.protobuf.Timestamp built_at = 16;
+  google.protobuf.Duration build_duration = 17;
+}
+
+message PutEnvironmentRequest {
+  string name = 1;
+  string repo = 2;
+  string snapshot_id = 3;
+  string recipe = 4;
+  string recipe_path = 5;
+  string recipe_hash = 6;
+  string image = 7;
+  string base_commit = 8;
+  map<string, string> tools = 9;
+  repeated int32 ports = 10;
+  google.protobuf.Duration auto_stop_after = 11;
+  string directory = 12;
+  google.protobuf.Duration build_duration = 13;
+}
+
+message PutEnvironmentResponse {
+  Environment environment = 1;
+}
+
+message GetEnvironmentRequest {
+  // An environment ID or name.
+  string name = 1;
+}
+
+message GetEnvironmentResponse {
+  Environment environment = 1;
+}
+
+message ListEnvironmentsRequest {
+  // Only environments of this repository.
+  string repo = 1;
+}
+
+message ListEnvironmentsResponse {
+  repeated Environment environments = 1;
+}
+
+message DeleteEnvironmentRequest {
+  string name = 1;
+}
+
+message DeleteEnvironmentResponse {}
+
+// ---------------------------------------------------------------------------
+// Public ports
+// ---------------------------------------------------------------------------
+
+// PublicPortService publishes one port of a sandbox on a public hostname:
+// https://<label>.<preview domain>, where label is random (130 bits) and not
+// derived from the sandbox. The relay asks for no Farstar token there and
+// passes every request, header (Authorization and cookies included) and
+// WebSocket upgrade through unchanged: the application on the port must
+// authenticate its users itself. Off by default, per port, revocable. The
+// hostname stays the same while the sandbox exists, across stop and start.
+service PublicPortService {
+  // PublishPort publishes a port. Publishing a port that is already public
+  // returns its existing hostname.
+  rpc PublishPort(PublishPortRequest) returns (PublishPortResponse);
+  rpc ListPublicPorts(ListPublicPortsRequest) returns (ListPublicPortsResponse);
+  // UnpublishPort revokes the hostname. New requests to it are refused at
+  // once on the relay in this process, within a few seconds on others, and
+  // open connections through it are closed.
+  rpc UnpublishPort(UnpublishPortRequest) returns (UnpublishPortResponse);
+}
+
+message PublicPort {
+  string sandbox_id = 1;
+  int32 port = 2;
+  // label is the hostname's first label.
+  string label = 3;
+  // url is where the port is reachable. Treat it as opaque: use it as given
+  // and do not build it from label, because the route behind it may change.
+  string url = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+
+message PublishPortRequest {
+  string sandbox_id = 1;
+  int32 port = 2;
+}
+
+message PublishPortResponse {
+  PublicPort public_port = 1;
+}
+
+message ListPublicPortsRequest {
+  // Only this sandbox's ports; all of the tenant's when empty.
+  string sandbox_id = 1;
+}
+
+message ListPublicPortsResponse {
+  repeated PublicPort public_ports = 1;
+}
+
+message UnpublishPortRequest {
+  string sandbox_id = 1;
+  int32 port = 2;
+}
+
+message UnpublishPortResponse {}

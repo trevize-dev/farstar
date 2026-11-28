@@ -1,0 +1,79 @@
+// Package tunnel carries multiplexed streams between an agent and a relay
+// over one outbound WebSocket.
+//
+// The agent dials out, so the sandbox needs no inbound network access. Once
+// connected, the relay opens streams to the agent (it is the HTTP client) and
+// the agent serves them (it is the HTTP server).
+package tunnel
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/hashicorp/yamux"
+)
+
+func config() *yamux.Config {
+	c := yamux.DefaultConfig()
+	c.EnableKeepAlive = true
+	c.KeepAliveInterval = 15 * time.Second
+	c.ConnectionWriteTimeout = 20 * time.Second
+	c.MaxStreamWindowSize = 1 << 20
+	c.LogOutput = io.Discard
+	return c
+}
+
+// Dial connects to a relay and returns the agent side of the tunnel. The
+// returned session is a net.Listener of streams opened by the relay.
+func Dial(ctx context.Context, url string, header http.Header) (*yamux.Session, error) {
+	c, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: header})
+	if err != nil {
+		return nil, err
+	}
+	return yamux.Server(netConn(c), config())
+}
+
+// Accept upgrades an HTTP request to the relay side of the tunnel. The caller
+// must keep the HTTP handler alive until the session is closed.
+func Accept(w http.ResponseWriter, r *http.Request) (*yamux.Session, error) {
+	// Agents are not browsers, so there is no origin to check; the caller
+	// authenticates the request before upgrading.
+	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	if err != nil {
+		return nil, err
+	}
+	return yamux.Client(netConn(c), config())
+}
+
+// Client wraps an established connection as the stream-opening side of a
+// nested tunnel.
+func Client(conn io.ReadWriteCloser) (*yamux.Session, error) { return yamux.Client(conn, config()) }
+
+// Server wraps an established connection as the stream-accepting side of a
+// nested tunnel.
+func Server(conn io.ReadWriteCloser) (*yamux.Session, error) { return yamux.Server(conn, config()) }
+
+func netConn(c *websocket.Conn) net.Conn {
+	c.SetReadLimit(-1)
+	return websocket.NetConn(context.Background(), c, websocket.MessageBinary)
+}
+
+// Pipe copies between a and b until either side ends, then closes both.
+// Streams have no half-close, so the first EOF ends the whole exchange.
+func Pipe(a, b io.ReadWriteCloser) {
+	done := make(chan struct{}, 2)
+	cp := func(dst io.Writer, src io.Reader) {
+		_, _ = io.Copy(dst, src)
+		done <- struct{}{}
+	}
+	go cp(a, b)
+	go cp(b, a)
+	<-done
+	_ = a.Close()
+	_ = b.Close()
+	<-done
+}

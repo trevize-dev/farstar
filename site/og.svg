@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630">
+  <rect width="1200" height="630" fill="#0b0e14"/>
+  <g fill="#a3a9b7" opacity="0.6">
+    <circle cx="90" cy="80" r="2"/><circle cx="420" cy="60" r="1.5"/><circle cx="700" cy="110" r="2"/>
+    <circle cx="1010" cy="70" r="1.5"/><circle cx="1120" cy="250" r="2"/><circle cx="820" cy="540" r="1.5"/>
+    <circle cx="560" cy="570" r="2"/><circle cx="160" cy="560" r="1.5"/><circle cx="1060" cy="560" r="2"/>
+  </g>
+  <path d="M960 60 Q966 142 1048 148 Q966 154 960 236 Q954 154 872 148 Q954 142 960 60Z" fill="#f5b942"/>
+  <text x="90" y="150" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="24" letter-spacing="3" fill="#a3a9b7">OPEN SOURCE · APACHE-2.0</text>
+  <text x="90" y="300" font-family="'Iowan Old Style', Palatino, Georgia, serif" font-size="112" fill="#ebe6d9">Farstar</text>
+  <text x="90" y="384" font-family="'Iowan Old Style', Palatino, Georgia, serif" font-size="50" fill="#ebe6d9">The session layer for any sandbox.</text>
+  <text x="90" y="548" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="26" fill="#f5b942">farstar.sh</text>
+</svg>

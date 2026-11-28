@@ -1,0 +1,164 @@
+# Example workflow for the hosted Farstar deployment.
+#
+# Copy to .github/workflows/deploy.yml to use it. See infra/README.md for the
+# secrets it expects and for the one-time state-store bootstrap, which must
+# be done before the first run: in CI a missing state store fails the run
+# instead of being created (https://alchemy.run/state-store#first-run-bootstrap).
+#
+#   pull request            plan against `prod`, nothing is changed
+#   pull request + label    `preview`: deploy the stage `pr-<number>`,
+#                           destroyed when the pull request closes
+#   push to main            deploy `prod`
+#
+# Based on https://alchemy.run/environments/ci
+
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - "cmd/**"
+      - "internal/**"
+      - "gen/**"
+      - "go.mod"
+      - "go.sum"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/deploy.yml"
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, closed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The names of the secrets every job passes to Alchemy. GitHub sets CI=true,
+# which makes Alchemy read credentials from the environment instead of a
+# profile (https://alchemy.run/environments/profiles).
+env:
+  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+  CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+  FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+  NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+  FARSTAR_SIGNING_KEY: ${{ secrets.FARSTAR_SIGNING_KEY }}
+  FARSTAR_VERIFY_KEY: ${{ secrets.FARSTAR_VERIFY_KEY }}
+  FARSTAR_ENCRYPTION_KEY: ${{ secrets.FARSTAR_ENCRYPTION_KEY }}
+
+jobs:
+  plan:
+    name: Plan (prod)
+    # Pull requests from forks get no secrets, so there is nothing to plan with.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action != 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: production
+    # Planning reads the same state a deploy writes, so the two take turns.
+    concurrency:
+      group: farstar-prod
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      # A plan builds the image to compare it with the deployed one
+      # (https://alchemy.run/docker/build-images#when-a-deploy-rebuilds).
+      - uses: docker/setup-buildx-action@v3
+      # Exposes the Actions cache to `docker buildx` (type=gha).
+      - uses: crazy-max/ghaction-github-runtime@v3
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Type-check
+        run: bun run typecheck
+      - name: Check credentials
+        run: bun alchemy provider check-env
+      - name: Plan
+        run: bun alchemy plan --stage prod
+
+  deploy:
+    name: Deploy (prod)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: production
+    # One production deploy at a time, and never cancel one half-way: a
+    # rolling relay update that is interrupted has to be finished by the
+    # next run (https://alchemy.run/fly/compute/machines#lifecycle).
+    concurrency:
+      group: farstar-prod
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: docker/setup-buildx-action@v3
+      - uses: crazy-max/ghaction-github-runtime@v3
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Check credentials
+        run: bun alchemy provider check-env
+      - name: Deploy
+        run: bun alchemy deploy --stage prod --yes
+
+  preview:
+    name: Deploy preview
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action != 'closed' &&
+      contains(github.event.pull_request.labels.*.name, 'preview') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: preview
+    concurrency:
+      group: farstar-pr-${{ github.event.number }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: docker/setup-buildx-action@v3
+      - uses: crazy-max/ghaction-github-runtime@v3
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Deploy
+        run: bun alchemy deploy --stage pr-${{ github.event.number }} --yes
+
+  preview-cleanup:
+    name: Destroy preview
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action == 'closed' &&
+      contains(github.event.pull_request.labels.*.name, 'preview') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: preview
+    concurrency:
+      group: farstar-pr-${{ github.event.number }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: infra
+    env:
+      STAGE: pr-${{ github.event.number }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: docker/setup-buildx-action@v3
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Refuse to destroy anything but a preview stage
+        run: |
+          case "$STAGE" in
+            pr-[0-9]*) ;;
+            *) echo "Refusing to destroy stage '$STAGE'"; exit 1 ;;
+          esac
+      - name: Destroy
+        run: bun alchemy destroy --stage "$STAGE" --yes

@@ -1,0 +1,225 @@
+# Farstar Helm chart values.
+#
+# The chart runs the three server modes as separate Deployments so they can be
+# scaled and placed independently. Postgres is not included: pass a URL.
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  # Required. The Farstar server image, built from the Dockerfile at the
+  # repository root, in a registry your cluster can pull from.
+  repository: ""
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Settings shared by the modes. Each maps to one variable in
+# docs/configuration.md.
+config:
+  # FARSTAR_RELAY_PUBLIC_URL (required): URL agents and clients use to reach
+  # the relay. Defaults to https://<ingress.relay.host> when that is set.
+  relayPublicUrl: ""
+  # FARSTAR_EGRESS_PUBLIC_URL: URL sandboxes use to reach the egress proxy.
+  # Defaults to https://<ingress.egress.host> when that ingress is enabled.
+  egressPublicUrl: ""
+  # FARSTAR_PREVIEW_DOMAIN: wildcard domain for preview URLs, such as
+  # preview.example.com. A sandbox port is served at <port>-<sandbox>.<domain>.
+  # When set and the ingress is enabled, *.<domain> is routed to the relay.
+  previewDomain: ""
+  # FARSTAR_LOG_LEVEL: debug, info, warn or error.
+  logLevel: info
+
+secrets:
+  # Name of a Secret you manage yourself. When set, the chart creates no Secret
+  # and the values below are ignored. It must hold these keys:
+  #   signing-key     FARSTAR_SIGNING_KEY     (read by control)
+  #   verify-key      FARSTAR_VERIFY_KEY      (read by relay and egress)
+  #   encryption-key  FARSTAR_ENCRYPTION_KEY  (read by control and egress)
+  #   database-url    FARSTAR_DATABASE_URL    (read by control and egress)
+  #   clickhouse-url  FARSTAR_CLICKHOUSE_URL  (optional, read by control)
+  existingSecret: ""
+  # Base64 Ed25519 private key seed (32 bytes). Create with `farstar keygen`.
+  signingKey: ""
+  # Base64 Ed25519 public key that belongs to the signing key. The modes run
+  # in separate pods here, so it cannot be derived and must be given.
+  verifyKey: ""
+  # Base64 32-byte key that encrypts stored provider credentials and secrets.
+  encryptionKey: ""
+  # Postgres connection string.
+  databaseUrl: ""
+  # Optional ClickHouse URL for usage and probe data.
+  clickhouseUrl: ""
+
+serviceAccount:
+  create: true
+  # Defaults to the release's full name when create is true, else "default".
+  name: ""
+  annotations: {}
+
+# Applied to every pod. The image runs as the non-root user 65532.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+# Applied to every container. /tmp is a writable emptyDir.
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+# Extra environment variables for every mode, as a list of Kubernetes env
+# entries. Each mode also has its own extraEnv.
+extraEnv: []
+
+# --- Control plane: the API clients talk to. Needs outbound access to the
+# sandbox providers' APIs and to Postgres.
+control:
+  enabled: true
+  replicaCount: 1
+  service:
+    type: ClusterIP
+    port: 8080
+    annotations: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+  terminationGracePeriodSeconds: 60
+  # Seconds to wait before shutdown starts, so load balancers stop sending
+  # new requests to the pod first.
+  preStopSleepSeconds: 5
+  podAnnotations: {}
+  podLabels: {}
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+
+# --- Relay: holds the long-lived WebSocket tunnels from sandbox agents and
+# serves the sandbox API and preview URLs. Needs no database.
+relay:
+  enabled: true
+  # Before raising this, check that your Farstar version routes a request to
+  # the relay replica that holds the sandbox's tunnel.
+  replicaCount: 1
+  service:
+    type: ClusterIP
+    port: 8081
+    annotations: {}
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+  # A relay pod that stops drops every tunnel it holds. The grace period is
+  # the longest a stopping pod may keep serving open tunnels before it is
+  # killed. It also bounds how long a rollout or node drain waits per pod.
+  terminationGracePeriodSeconds: 600
+  preStopSleepSeconds: 15
+  # Rollouts start the new pod before stopping the old one.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  podDisruptionBudget:
+    enabled: true
+    # Set exactly one. With a single replica, maxUnavailable: 1 still lets a
+    # node drain evict the relay; use maxUnavailable: 0 to block drains until
+    # you move it yourself.
+    maxUnavailable: 1
+    minAvailable: ""
+  podAnnotations: {}
+  podLabels: {}
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+
+# --- Egress secret proxy: sandboxes send outbound requests through it so
+# credentials never enter the sandbox. Needs Postgres.
+egress:
+  enabled: true
+  replicaCount: 1
+  service:
+    # Sandboxes must reach the egress proxy from outside the cluster. Use the
+    # egress ingress below, or set this to LoadBalancer.
+    type: ClusterIP
+    port: 8082
+    annotations: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+  terminationGracePeriodSeconds: 60
+  preStopSleepSeconds: 5
+  podAnnotations: {}
+  podLabels: {}
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+
+# Probes on GET /healthz, the same for every mode.
+probes:
+  startup:
+    periodSeconds: 2
+    failureThreshold: 60
+  readiness:
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+  liveness:
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 6
+
+ingress:
+  enabled: false
+  className: ""
+
+  # Control plane API.
+  control:
+    host: ""
+    annotations: {}
+    # Secret with the certificate for the host. Leave empty when the ingress
+    # controller supplies a default certificate.
+    tlsSecretName: ""
+
+  # Relay. One Ingress carries the relay host and, when config.previewDomain
+  # is set, the wildcard host *.<previewDomain>.
+  relay:
+    host: ""
+    # The relay serves long-lived WebSocket tunnels. Most ingress controllers
+    # close idle or long connections after about a minute unless told not to.
+    # See deploy/helm/README.md. Example for ingress-nginx:
+    #   nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    #   nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    #   nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    annotations: {}
+    tlsSecretName: ""
+    # Secret with a wildcard certificate for *.<previewDomain>.
+    previewTlsSecretName: ""
+
+  # Egress proxy. Off by default.
+  egress:
+    enabled: false
+    host: ""
+    annotations: {}
+    tlsSecretName: ""

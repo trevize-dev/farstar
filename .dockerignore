@@ -1,0 +1,26 @@
+# Keep the build context to the Go sources.
+.git
+.gitignore
+.dockerignore
+Dockerfile
+
+# Not needed to build the binaries
+deploy/
+docs/
+infra/
+sdk/
+*.md
+LICENSE
+package.json
+
+# Local artefacts and secrets
+node_modules/
+dist/
+bin/
+.alchemy/
+.env
+.env.*
+__pycache__/
+*.egg-info/
+.venv/
+.DS_Store

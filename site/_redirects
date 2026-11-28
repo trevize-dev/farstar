@@ -1,0 +1,7 @@
+# Cloudflare Pages-style rewrites. Status 200 means "serve this file at the
+# requested URL" (a rewrite, not a redirect).
+#
+# Go vanity import path: `go get` requests https://farstar.sh/farstar?go-get=1
+# and sub-paths such as /farstar/cmd/farstar?go-get=1. Every one of them must
+# answer with the page that carries the go-import meta tag.
+/farstar/*  /farstar/  200

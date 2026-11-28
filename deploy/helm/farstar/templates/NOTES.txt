@@ -1,0 +1,20 @@
+Farstar {{ .Chart.AppVersion }} is installed as release "{{ .Release.Name }}".
+
+Modes running:
+{{- range $component := list "control" "relay" "egress" }}
+{{- if (index $.Values $component).enabled }}
+  - {{ $component }}: service {{ include "farstar.fullname" $ }}-{{ $component }}
+{{- end }}
+{{- end }}
+{{- if .Values.control.enabled }}
+
+Relay URL given to agents and clients: {{ include "farstar.relayPublicUrl" . }}
+{{- end }}
+{{- if not .Values.ingress.enabled }}
+
+The ingress is disabled. Sandboxes must reach the relay and the egress proxy
+over HTTPS, and clients must reach the control plane and the relay.
+{{- end }}
+
+The relay holds long-lived WebSocket tunnels. Check that your ingress or load
+balancer does not cut them off: see deploy/helm/README.md.

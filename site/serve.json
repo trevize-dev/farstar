@@ -1,0 +1,4 @@
+{
+  "trailingSlash": true,
+  "rewrites": [{ "source": "/farstar/**", "destination": "/farstar/index.html" }]
+}

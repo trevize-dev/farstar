@@ -1,0 +1,27 @@
+{
+  "model": "gpt-4o-mini-tts-2025-12-15",
+  "voice": "cedar",
+  "instructions": "You are the onboard computer of a small starship in a 1980s neo-noir science fiction film, speaking to the pilot over the cockpit speakers at night. Calm, low, unhurried and warm, but slightly detached. Precise diction, short pauses between sentences, quiet confidence with a hint of melancholy. Not robotic, not cheerful, never salesy.",
+  "lines": {
+    "online": "Systems online. Canopy opening.",
+    "approach": "Evening, pilot. This is the Far Star: the session layer for any sandbox. See that spire? That's the relay. Everything we do tonight runs through it.",
+    "docks": "Every sandbox provider speaks its own dialect. Pick the dock you already pay for. We connect with your account, and your own keys. Your provider still runs the sandbox, and bills it.",
+    "docked": "Docked. Your account, your keys.",
+    "launch": "Now we launch a sandbox into your provider. Watch the rail.",
+    "launched": "The agent inside is dialing out to the relay. Link established. Nothing connects in, so the sandbox needs no open ports.",
+    "core": "Eight systems. The same controls on every provider. Touch a panel.",
+    "sys-commands": "Commands. Run anything, and get its output and exit code back.",
+    "sys-files": "Files. Read and write anywhere in the sandbox.",
+    "sys-terminals": "Terminals. A live, interactive shell.",
+    "sys-ports": "Ports. Reach anything listening inside, as if it were next to you.",
+    "sys-previews": "Previews. Share a link that serves a port in the sandbox.",
+    "sys-desktop": "Desktop. Watch the sandbox's screen, and use it.",
+    "sys-tunnel": "Tunnel. Bring the sandbox to your own machine, and work as if it were local.",
+    "sys-secrets": "Secrets. They never come aboard. More on that at the gate.",
+    "checkpoint": "Real secrets never come aboard the sandbox. It carries a placeholder. At this gate, the proxy swaps in the real value, but only for hosts you allow.",
+    "allowed": "Allowed host. Placeholder swapped for the real key, on the way out.",
+    "denied": "Unknown host. No swap. A leaked placeholder is worth nothing.",
+    "edge": "That's the ship. To fly it yourself, it takes four commands. When you're ready, engage.",
+    "arrived": "Welcome to the far side, pilot. The code is on GitHub. The manual is at farstar dot s h."
+  }
+}

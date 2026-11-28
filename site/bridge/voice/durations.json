@@ -1,0 +1,22 @@
+{
+  "online": 3.456,
+  "approach": 11.016,
+  "docks": 11.856,
+  "docked": 3.864,
+  "launch": 4.56,
+  "launched": 8.568,
+  "core": 7.248,
+  "sys-commands": 5.112,
+  "sys-files": 4.32,
+  "sys-terminals": 3.456,
+  "sys-ports": 4.8,
+  "sys-previews": 4.512,
+  "sys-desktop": 4.2,
+  "sys-tunnel": 5.568,
+  "sys-secrets": 4.512,
+  "checkpoint": 10.512,
+  "allowed": 4.56,
+  "denied": 5.448,
+  "edge": 5.808,
+  "arrived": 7.656
+}

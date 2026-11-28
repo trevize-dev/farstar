@@ -1,0 +1,23 @@
+{{- $pdb := .Values.relay.podDisruptionBudget }}
+{{- if and .Values.relay.enabled $pdb.enabled }}
+{{- $hasMin := not (kindIs "invalid" $pdb.minAvailable) | and (ne (toString $pdb.minAvailable) "") }}
+{{- $hasMax := not (kindIs "invalid" $pdb.maxUnavailable) | and (ne (toString $pdb.maxUnavailable) "") }}
+{{- if eq $hasMin $hasMax }}
+{{- fail "relay.podDisruptionBudget: set exactly one of minAvailable and maxUnavailable" }}
+{{- end }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "farstar.fullname" . }}-relay
+  labels:
+    {{- include "farstar.labels" (dict "root" . "component" "relay") | nindent 4 }}
+spec:
+  {{- if $hasMin }}
+  minAvailable: {{ $pdb.minAvailable }}
+  {{- else }}
+  maxUnavailable: {{ $pdb.maxUnavailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "farstar.selectorLabels" (dict "root" . "component" "relay") | nindent 6 }}
+{{- end }}

@@ -1,0 +1,61 @@
+# Farstar on a single machine: Postgres plus one `farstar` container that runs
+# the control plane, the relay and the egress proxy in one process.
+#
+# Copy .env.example to .env and fill it in first. See README.md.
+
+name: farstar
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: farstar
+      POSTGRES_DB: farstar
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U farstar -d farstar"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  farstar:
+    image: ${FARSTAR_IMAGE:-farstar:local}
+    build:
+      context: ../..
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      FARSTAR_MODES: control,relay,egress
+      FARSTAR_DATABASE_URL: postgres://farstar:${POSTGRES_PASSWORD}@postgres:5432/farstar?sslmode=disable
+      # FARSTAR_VERIFY_KEY is not set: it is derived from the signing key when
+      # all modes run in one process.
+      FARSTAR_SIGNING_KEY: ${FARSTAR_SIGNING_KEY:?set FARSTAR_SIGNING_KEY in .env}
+      FARSTAR_ENCRYPTION_KEY: ${FARSTAR_ENCRYPTION_KEY:?set FARSTAR_ENCRYPTION_KEY in .env}
+      FARSTAR_RELAY_PUBLIC_URL: ${FARSTAR_RELAY_PUBLIC_URL:?set FARSTAR_RELAY_PUBLIC_URL in .env}
+      FARSTAR_EGRESS_PUBLIC_URL: ${FARSTAR_EGRESS_PUBLIC_URL:-}
+      FARSTAR_PREVIEW_DOMAIN: ${FARSTAR_PREVIEW_DOMAIN:-}
+      FARSTAR_CLICKHOUSE_URL: ${FARSTAR_CLICKHOUSE_URL:-}
+      FARSTAR_LOG_LEVEL: ${FARSTAR_LOG_LEVEL:-info}
+    ports:
+      # Bound to localhost by default: put a TLS-terminating reverse proxy in
+      # front. Set FARSTAR_BIND=0.0.0.0 to publish the ports directly.
+      - "${FARSTAR_BIND:-127.0.0.1}:8080:8080" # control plane API
+      - "${FARSTAR_BIND:-127.0.0.1}:8081:8081" # relay: tunnels, sandbox API, previews
+      - "${FARSTAR_BIND:-127.0.0.1}:8082:8082" # egress secret proxy
+    healthcheck:
+      # Probes GET /healthz on every mode this container runs.
+      test: ["CMD", "farstar", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    # Give open tunnels time to close before the container is killed.
+    stop_grace_period: 1m
+
+volumes:
+  postgres-data:

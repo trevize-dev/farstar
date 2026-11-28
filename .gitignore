@@ -1,0 +1,11 @@
+node_modules/
+dist/
+bin/
+.alchemy/
+.env
+.env.*
+__pycache__/
+*.egg-info/
+.venv/
+/farstar
+/farstar-agent*

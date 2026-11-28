@@ -1,0 +1,28 @@
+{
+  "name": "@farstar/infra",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "Alchemy stack for the hosted Farstar deployment.",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "check-env": "alchemy provider check-env",
+    "plan": "alchemy plan",
+    "deploy": "alchemy deploy",
+    "destroy": "alchemy destroy"
+  },
+  "dependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.87",
+    "@alchemy.run/docker": "2.0.0-beta.87",
+    "@alchemy.run/fly": "2.0.0-beta.87",
+    "@alchemy.run/neon": "2.0.0-beta.87",
+    "@effect/platform-bun": "4.1.7",
+    "@effect/platform-node": "4.1.7",
+    "alchemy": "2.0.0-beta.87",
+    "effect": "4.1.7"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "7.0.2"
+  }
+}

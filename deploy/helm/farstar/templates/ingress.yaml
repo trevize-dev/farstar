@@ -1,0 +1,22 @@
+{{- if .Values.ingress.enabled }}
+{{- $ing := .Values.ingress }}
+{{- if .Values.control.enabled }}
+{{- $host := required "ingress.control.host is required when the ingress is enabled" $ing.control.host }}
+---
+{{ include "farstar.ingress" (dict "root" . "component" "control" "annotations" $ing.control.annotations "hosts" (list (dict "host" $host "tlsSecretName" $ing.control.tlsSecretName))) }}
+{{- end }}
+{{- if .Values.relay.enabled }}
+{{- $host := required "ingress.relay.host is required when the ingress is enabled" $ing.relay.host }}
+{{- $hosts := list (dict "host" $host "tlsSecretName" $ing.relay.tlsSecretName) }}
+{{- with .Values.config.previewDomain }}
+{{- $hosts = append $hosts (dict "host" (printf "*.%s" .) "tlsSecretName" $ing.relay.previewTlsSecretName) }}
+{{- end }}
+---
+{{ include "farstar.ingress" (dict "root" . "component" "relay" "annotations" $ing.relay.annotations "hosts" $hosts) }}
+{{- end }}
+{{- if and .Values.egress.enabled $ing.egress.enabled }}
+{{- $host := required "ingress.egress.host is required when ingress.egress.enabled is true" $ing.egress.host }}
+---
+{{ include "farstar.ingress" (dict "root" . "component" "egress" "annotations" $ing.egress.annotations "hosts" (list (dict "host" $host "tlsSecretName" $ing.egress.tlsSecretName))) }}
+{{- end }}
+{{- end }}

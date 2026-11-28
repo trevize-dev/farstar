@@ -1,0 +1,106 @@
+# Far Star art sources
+
+These assets were created with the built-in ImageGen tool. Each source PNG is the untouched generation selected for its matching WebP. The WebPs retain the generated pixel dimensions and use quality 88.
+
+ImageGen produced near-chroma fills with small RGB variations. The green key uses channel dominance, a soft edge, and despill. The magenta holds were detected by color and filled with a near-black glass vignette. The fitted corners follow the projected screen edges, including the rounded CRT surrounds.
+
+The plate horizons and docking-bay centers are visual estimates. The checkpoint horizon sits around 62% from the top after iteration. Its foreground lane converges slightly lower in the frame.
+
+## cockpit
+
+[cockpit.webp](cockpit.webp) · [raw/cockpit.png](../../../design/bridge/raw/cockpit.png)
+
+```text
+Use case: photorealistic-natural
+A single frame for the original Far Star spacecraft cockpit overlay. Generate at the largest supported wide landscape resolution, near 16:9, with image edge to edge and no matte bars. Seated first-person pilot view, symmetrical forward-facing camera at eye level. A broad gently curved canopy occupies the upper 60 percent, divided into three panes by exactly two slim angled metal struts. Every visible pixel of all three panes is solid digital chroma green (#00FF00). Treat these three green panes as flat postproduction holdouts with sharp boundaries: no reflections, gradients, grain, rain, cast shadows, green glow, or view beyond the panes. The thick cockpit frame and handles around the outer image edge are physical painted metal and padding. The lower 35 percent contains a chunky, plausible control console with worn painted metal, rivets, routed cables, toggle switches and a few tiny, discreet amber and green phosphor indicator dots. EXACTLY THREE large physical retro CRT monitors on the main dashboard in one row, a wide landscape screen in the middle and a smaller landscape screen at either side. All three face the viewer and are fully visible, each with its own clearly separated thick bezel. Every active screen face is filled with one perfectly uniform solid patch of digital chroma magenta (#FF00FF), without text, grid, reflection, texture, shading, bloom or glow. No other large display or magenta surface. Dim interior with soft amber console light and orange rim light. No pilot or occupants.
+Original live-action late-1970s to 1980s practical-effects science fiction and neo-noir, shot on anamorphic film with real miniature models and in-camera lighting. Photographic fine detail, light film grain, deep blacks, warm sodium-vapour light from below, carefully placed cyan and magenta accents, occasional cold white lights. Wet materials, visible rain and atmospheric smoke wherever appropriate. Entirely original shapes and designs, without reference to any specific film. No readable text or letters anywhere, no logos, no watermarks. Any signage uses abstract geometric strokes without letterforms. Avoid cartoon, anime, and modern glossy CGI. Keep all greens except the canopy to a few tiny subdued indicator dots. Keep all magenta inside the three screen faces.
+```
+
+## plate-approach
+
+[plate-approach.webp](plate-approach.webp) · [raw/plate-approach.png](../../../design/bridge/raw/plate-approach.png)
+
+```text
+Use case: photorealistic-natural
+Flight plate for the Far Star's approach to the city. Generate at the largest supported landscape resolution, preferably a wide cinematic landscape near 16:9, edge-to-edge without matte bars. Eye level around the 30th floor in the same rain-soaked megacity at night. Set the visual horizon and flight-level vanishing point near 58% of image height from the top. Show dense but clearly layered urban skyline in depth, shadowed foreground silhouettes, near buildings lower at the sides and a broad flight path through its center. Exactly one very tall, slender freestanding communications relay spire slightly right of center, alone above the other architecture, with a distinct tiny sharply locatable cold-white signal beacon at the very tip. The relay tower is industrial, needle-like and vertical with narrow ribs and crossbars, its base fading into the middle distance. Lower blocks have varied shapes and flat roofs, immersed in bands of city smoke with warm orange light welling upward, and restrained cyan-magenta glimmers. Strong atmospheric perspective, visible slanted rain, palpable depth, no foreground spacecraft or cockpit.
+Original live-action late-1970s to 1980s practical-effects science fiction and neo-noir, shot on anamorphic film with real miniature models and in-camera lighting. Photographic fine detail, light film grain, deep blacks, warm sodium-vapour light from below, carefully placed cyan and magenta accents, occasional cold white lights. Wet materials, visible rain and atmospheric smoke wherever appropriate. Entirely original shapes and designs, without reference to any specific film. No readable text or letters anywhere, no logos, no watermarks. Any signage uses abstract geometric strokes without letterforms. Avoid cartoon, anime, and modern glossy CGI.
+```
+
+## plate-docks
+
+[plate-docks.webp](plate-docks.webp) · [raw/plate-docks.png](../../../design/bridge/raw/plate-docks.png)
+
+```text
+Use case: photorealistic-natural
+Flight plate for the Far Star's docking district. Generate at the largest supported landscape resolution, preferably a wide cinematic landscape near 16:9, edge-to-edge without matte bars. Eye level around the 30th floor in the same rain-soaked megacity at night. Set the visual horizon and flight-level vanishing point near 58% of image height from the top. Exactly three huge, distinct industrial docking gantries, side by side across the full frame. Each gantry has one clearly visible broad, open rectilinear landing bay facing the viewer, separated from the other bays by city gaps. Left portal lit warm sodium amber, central portal clearly cyan, right portal distinctly violet. Put the bay openings near the same vertical level and at about 22, 50, and 78 percent of frame width so all three are unmistakable at a glance. Build them from heavy weathered metals, scaffold trusses, lights and service walkways. Keep the front of each bay unobstructed. High altitude over the city with rainy smoke and orange atmosphere peeking through gaps between the gantries and far below. No cockpit, no foreground spacecraft.
+Original live-action late-1970s to 1980s practical-effects science fiction and neo-noir, shot on anamorphic film with real miniature models and in-camera lighting. Photographic fine detail, light film grain, deep blacks, warm sodium-vapour light from below, carefully placed cyan and magenta accents, occasional cold white lights. Wet materials, visible rain and atmospheric smoke wherever appropriate. Entirely original shapes and designs, without reference to any specific film. No readable text or letters anywhere, no logos, no watermarks. Any signage uses abstract geometric strokes without letterforms. Avoid cartoon, anime, and modern glossy CGI.
+```
+
+## plate-launch
+
+[plate-launch.webp](plate-launch.webp) · [raw/plate-launch.png](../../../design/bridge/raw/plate-launch.png)
+
+```text
+Use case: photorealistic-natural
+A landscape flight plate for Far Star's launch corridor at the largest supported cinematic landscape dimensions near 16:9. Highly specific framing: the upper 58 percent of the image includes the night sky, the distant relay mast, the upper lengths of the canyon walls and rain, and NO launch rail. A single raised lit industrial launch rail enters from the bottom edge and occupies the lower 42 percent of the image, receding along the lower central image to its endpoint at 58 percent of the total image height and around 55 percent of the width. The two rows of tiny warm guide lamps visibly converge there. The camera is at the 30th floor over a deep skyscraper canyon, looking forward with a slight downward glance showing the shadowed depth between the wet high-rise walls. A distant industrial communications relay rises immediately above the end of the rail, a clearly upright very slender needle-like mast with thin ribs, crossbars, and a distinct pinpoint white light fixed to its very tip. Strong cinematic depth in several planes, side towers framing the forward lane, mist and orange light welling up from far below, discrete reflections on wet steel. The rail is a miniature physical steel guideway, no road traffic or foreground ships. Keep its furthest convergence firmly in the lower half of the shot.
+Original live-action late-1970s to 1980s practical-effects science fiction and neo-noir, shot on anamorphic film with real miniature models and in-camera lighting. Photographic fine detail, light film grain, deep blacks, wet reflective materials, warm orange sodium-vapour light from below, carefully placed cyan and magenta accents and occasional cold white lights. The rain is visible and atmospheric. Original industrial architecture and original designs. Any signage consists only of abstract geometric strokes. No readable text, letters, logos, watermarks, cockpit, camera overlay, crop bars, cartoon, anime or glossy modern CGI.
+```
+
+## plate-core
+
+[plate-core.webp](plate-core.webp) · [raw/plate-core.png](../../../design/bridge/raw/plate-core.png)
+
+```text
+Use case: photorealistic-natural
+Flight plate for Far Star inside a gargantuan enclosed megastructure atrium, internally rain-soaked and filled with wet industrial towers, suspended catwalks, hazy service decks and an overhead enclosure glimpsed in shadow. Generate at the largest supported landscape resolution, preferably a wide cinematic landscape near 16:9, edge-to-edge without matte bars. Eye level around the 30th floor in the same rain-soaked megacity at night. Set the visual horizon and flight-level vanishing point near 58% of image height from the top. Flight corridor open through the center at the 58 percent vanishing point. The shot must contain EXACTLY EIGHT large blank rectangular tracking panels built into the railings or walls, deliberately arranged as a countable grid of FOUR columns and TWO separated rows, with clear space between all eight panels. Four upper panels run across the upper third, at approximately 14, 38, 62, and 86 percent of frame width. Four lower panels run at the same four x positions across the lower third. All eight rectangles are fully contained in frame, completely visible and unobstructed, and may vary subtly in rectangular perspective. Give every panel a narrow, unlit dark-metal surround and fill all eight faces edge to edge with completely solid digital chroma magenta (#FF00FF), like flat 2D compositing holdouts. Each face is entirely smooth plain magenta: no glow, haze, grain, reflections, lettering, lighting variation, shadows or markings anywhere inside it. No ninth panel and no other magenta anywhere. Illuminate the metal architecture in sodium-amber and soft cyan light and keep all eight screen surfaces equally prominent and easy to isolate.
+Original live-action late-1970s to 1980s practical-effects science fiction and neo-noir, shot on anamorphic film with real miniature models and in-camera lighting. Photographic fine detail, light film grain, deep blacks, warm sodium-vapour light from below, carefully placed cyan and magenta accents, occasional cold white lights. Wet materials, visible rain and atmospheric smoke wherever appropriate. Entirely original shapes and designs, without reference to any specific film. No readable text or letters anywhere, no logos, no watermarks. Any signage uses abstract geometric strokes without letterforms. Avoid cartoon, anime, and modern glossy CGI. Magenta is restricted to the eight exact rectangular holdouts.
+```
+
+## plate-checkpoint
+
+[plate-checkpoint.webp](plate-checkpoint.webp) · [raw/plate-checkpoint.png](../../../design/bridge/raw/plate-checkpoint.png)
+
+```text
+Use case: photorealistic-natural
+One original wide 16:9 cinematic frame for a rain-soaked nighttime flight through a vast industrial city, at the largest supported landscape resolution. Compose in two explicit image zones. The top 57 percent shows the dark sky, rain, and the upper silhouette of a monumental open steel customs and scanner gate standing between two towers. At exactly the division between the top 57 percent and bottom 43 percent, see the orange misty horizon and a tiny pinpoint of warm guide light centered horizontally through the gate. Below that point, in the lower 43 percent ONLY, two diagonal strings of warm amber approach guide lights diverge toward the left and right of the bottom frame edge, suspended over a yawning vertical city canyon. Make the farthest point of the flight lane visibly close to the image's center, vertically just below center, and prevent the guide light lines from meeting far down in the frame. The camera is high above the lower city, angled down very slightly so the gate remains fully legible and the skyline aligns with the far end of the guide lights. The gate follows a huge semicircular arch spanning the towers with a clear open lower aperture. Brilliant thin horizontal red scanner lasers break across the opening against wisps of rain, framing the flight path. 1980s practical miniature cinematography on anamorphic film, live-action photo realism, fine film grain, rain-soaked and reflective dark metal, orange sodium-vapour haze rising from below, small cyan and magenta accents and cold white searchlights. Original designs only, with no references to any specific movie. No title, letters, logos, watermark, people, spacecraft, frame border, cockpit, cartoon, anime or glossy CGI.
+```
+
+## plate-edge
+
+[plate-edge.webp](plate-edge.webp) · [raw/plate-edge.png](../../../design/bridge/raw/plate-edge.png)
+
+```text
+Use case: photorealistic-natural
+Flight plate for the Far Star at the edge of the city at night. Generate at the largest supported wide cinematic landscape resolution near 16:9, edge-to-edge without matte bars. This is where the rainy city ends and the ship gently rises above a dark ocean of clouds. The soft horizon of the cloud deck sits at 58 percent of image height from the top. The vast upper half is a nearly black, clear star field with restrained starlight and an extremely faint cool cyan-violet aurora far away. Beneath, discrete orange sodium light from the city filters up through layered dark billowing clouds, especially at the lower left and center. Only hints of the final distant towers fall away beneath the clouds at the bottom edges. Calm and immense, moist smoky atmosphere down low with final rain streaks at the low edges, clear stars overhead. No ship, cockpit, moon, or foreground object.
+Original live-action late-1970s to 1980s practical-effects science fiction and neo-noir, shot on anamorphic film with real miniature models and in-camera lighting. Photographic fine detail, light film grain, deep blacks, warm sodium-vapour light from below, carefully placed cyan and magenta accents, occasional cold white lights. Wet materials, visible rain and atmospheric smoke wherever appropriate. Entirely original shapes and designs, without reference to any specific film. No readable text or letters anywhere, no logos, no watermarks. Any signage uses abstract geometric strokes without letterforms. Avoid cartoon, anime, and modern glossy CGI.
+```
+
+## near-tower-a
+
+[near-tower-a.webp](near-tower-a.webp) · [raw/near-tower-a.png](../../../design/bridge/raw/near-tower-a.png)
+
+```text
+Use case: photorealistic-natural
+A single foreground building element for Far Star's cockpit fly-bys, photographed as a close practical miniature using the largest supported portrait frame. One tall skyscraper section fills the entire frame height, top and bottom cropped. Angular ribbed gunmetal architecture, wet panels, small warm lit windows and a vertical cyan abstract geometric sign on its side, with no legible characters. Show two adjoining facades and their edge in a three-quarter view. Give the building a readable outer silhouette with narrow but visible green strips on both left and right margins and some interesting projecting ledges. No neighboring buildings or city sky. Isolated VFX element on a perfectly flat, uniformly lit solid digital chroma green (#00FF00) field to every edge including gaps in the silhouette. No gradient, horizon, shadows, reflections, cast light, rain, or grain in the green background. Keep rain and wet effects on the model surface; use hard silhouettes and black, orange, cyan or magenta lighting on the model to avoid green spill.
+Original live-action late-1970s to 1980s practical-effects science fiction and neo-noir, shot on anamorphic film with real miniature models and in-camera lighting. Photographic fine detail, light film grain, deep blacks, warm sodium-vapour light from below, carefully placed cyan and magenta accents, occasional cold white lights. Wet materials, visible rain and atmospheric smoke wherever appropriate. Entirely original shapes and designs, without reference to any specific film. No readable text or letters anywhere, no logos, no watermarks. Any signage uses abstract geometric strokes without letterforms. Avoid cartoon, anime, and modern glossy CGI.
+```
+
+## near-tower-b
+
+[near-tower-b.webp](near-tower-b.webp) · [raw/near-tower-b.png](../../../design/bridge/raw/near-tower-b.png)
+
+```text
+Use case: photorealistic-natural
+A single foreground building element for Far Star's cockpit fly-bys, photographed as a close practical miniature using the largest supported portrait frame. One tall industrial skyscraper section fills the entire frame height, top and bottom cropped. Rounded corner modules, broad horizontal rows of recessed dark band windows with sparse amber windows, exterior ducts and catwalk details, and a panel of dim magenta geometric neon shapes with no legible characters. Show this as one independent building with two receding facades and dark wet metal, with visible green strips left and right of the building silhouette. No neighboring structures or views of the city. Isolated VFX element on a perfectly flat, uniformly lit solid digital chroma green (#00FF00) field to every edge including gaps in the silhouette. No gradient, horizon, shadows, reflections, cast light, rain, or grain in the green background. Keep rain and wet effects on the model surface; use hard silhouettes and black, orange, cyan or magenta lighting on the model to avoid green spill.
+Original live-action late-1970s to 1980s practical-effects science fiction and neo-noir, shot on anamorphic film with real miniature models and in-camera lighting. Photographic fine detail, light film grain, deep blacks, warm sodium-vapour light from below, carefully placed cyan and magenta accents, occasional cold white lights. Wet materials, visible rain and atmospheric smoke wherever appropriate. Entirely original shapes and designs, without reference to any specific film. No readable text or letters anywhere, no logos, no watermarks. Any signage uses abstract geometric strokes without letterforms. Avoid cartoon, anime, and modern glossy CGI.
+```
+
+## near-traffic
+
+[near-traffic.webp](near-traffic.webp) · [raw/near-traffic.png](../../../design/bridge/raw/near-traffic.png)
+
+```text
+Use case: photorealistic-natural
+A small cluster of exactly four separate original flying utility vehicles for Far Star's cockpit fly-bys. Generate at the largest supported wide landscape resolution. Four chunky rectangular 1980s miniature-style armored city shuttles with blunt metal noses, asymmetrical side-mounted housings and short boxy control surfaces. They are modest urban vehicles with no weapons. Show them staggered in space at different depths and positions across the middle of the image, each fully visible, separated by green gaps and surrounded by generous green margins. Use different three-quarter viewing angles so we see paired cold-white headlights on some and red tail lights on others. Subtly wet charcoal painted metal, individual rivets and restrained warm rim light. The lamps are bright but tightly bounded, with no light rays outside the silhouettes. Isolated VFX element on a perfectly flat, uniformly lit solid digital chroma green (#00FF00) field to every edge including gaps in the silhouette. No gradient, horizon, shadows, reflections, cast light, rain, or grain in the green background. Keep rain and wet effects on the model surface; use hard silhouettes and black, orange, cyan or magenta lighting on the model to avoid green spill.
+Original live-action late-1970s to 1980s practical-effects science fiction and neo-noir, shot on anamorphic film with real miniature models and in-camera lighting. Photographic fine detail, light film grain, deep blacks, warm sodium-vapour light from below, carefully placed cyan and magenta accents, occasional cold white lights. Wet materials, visible rain and atmospheric smoke wherever appropriate. Entirely original shapes and designs, without reference to any specific film. No readable text or letters anywhere, no logos, no watermarks. Any signage uses abstract geometric strokes without letterforms. Avoid cartoon, anime, and modern glossy CGI.
+```

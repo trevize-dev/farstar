@@ -1,0 +1,27 @@
+# Values for `helm lint` and `helm template`. The keys are not real.
+image:
+  repository: registry.example.com/farstar
+config:
+  previewDomain: preview.example.com
+secrets:
+  signingKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  verifyKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  encryptionKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  databaseUrl: postgres://farstar:password@postgres.example.com:5432/farstar
+ingress:
+  enabled: true
+  className: nginx
+  control:
+    host: api.example.com
+    tlsSecretName: farstar-control-tls
+  relay:
+    host: relay.example.com
+    tlsSecretName: farstar-relay-tls
+    previewTlsSecretName: farstar-preview-tls
+    annotations:
+      nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+      nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  egress:
+    enabled: true
+    host: egress.example.com
+    tlsSecretName: farstar-egress-tls

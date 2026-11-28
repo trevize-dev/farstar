@@ -1,0 +1,11 @@
+# Generates the control-plane client used by the SDK. Run `bun run generate`.
+version: v2
+clean: true
+inputs:
+  - directory: ../../proto
+plugins:
+  - local: protoc-gen-es
+    out: src/gen
+    opt:
+      - target=ts
+      - import_extension=js
