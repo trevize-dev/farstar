@@ -192,5 +192,7 @@ bun run test        # vitest
 bun run build:gui
 ```
 
-The SDK is a `file:` dependency on `sdk/typescript` (build it first with
-`bun run build` there). Publishing needs it as a versioned npm dependency.
+The plugin and the SDK are members of one Bun workspace. The plugin depends
+on the SDK as `workspace:^`, so a checkout always uses the SDK next to it
+(build it first with `bun run build` in `sdk/typescript`). Publishing writes
+the real version range into the package.
