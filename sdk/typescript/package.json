@@ -1,6 +1,6 @@
 {
   "name": "farstar",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Farstar: the session layer for any sandbox.",
   "license": "Apache-2.0",
   "homepage": "https://farstar.sh",

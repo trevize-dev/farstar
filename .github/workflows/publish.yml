@@ -1,0 +1,79 @@
+# Publishes the npm packages: the TypeScript SDK (`farstar`) and the opencode
+# plugin (`opencode-farstar`).
+#
+# A package is published when the version in its package.json is not on npm
+# yet. To release, bump the version in a commit to main; nothing else. A push
+# that bumps no version publishes nothing. Run it by hand (workflow_dispatch)
+# to check what would happen without publishing.
+#
+# Needs one repository secret, NPM_TOKEN: a granular npm access token that
+# may publish `farstar` and `opencode-farstar`.
+name: Publish
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - sdk/typescript/**
+      - plugins/opencode/**
+      - scripts/npm-publish.mjs
+      - .github/workflows/publish.yml
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Show what would be published without publishing
+        type: boolean
+        default: true
+
+# One publish at a time, never cancelled half-way.
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  npm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '--dry-run' || '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      # The SDK first: the plugin depends on it.
+      - name: Install the workspace
+        run: bun install --frozen-lockfile
+
+      - name: Check the SDK
+        working-directory: sdk/typescript
+        run: |
+          bun run typecheck
+          bun run test
+          bun run build
+
+      - name: Check the plugin
+        working-directory: plugins/opencode
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run test
+          bun run build:gui
+
+      # The token is given to the publish steps only, after every check
+      # passed and after all dependencies were installed.
+      - name: Publish the SDK
+        run: node scripts/npm-publish.mjs sdk/typescript $DRY_RUN
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Publish the plugin
+        run: node scripts/npm-publish.mjs plugins/opencode $DRY_RUN
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
