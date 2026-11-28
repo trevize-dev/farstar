@@ -35,7 +35,9 @@ permissions:
 
 jobs:
   npm:
-    runs-on: ubuntu-latest
+    # A boat.dev sandbox (the Boat CI GitHub App must have access to this
+    # repository). GitHub-hosted: ubuntu-latest.
+    runs-on: boat
     timeout-minutes: 15
     env:
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '--dry-run' || '' }}
