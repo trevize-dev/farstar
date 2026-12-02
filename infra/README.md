@@ -189,6 +189,8 @@ Both have an Alchemy provider. Neon's is the better documented and the more comp
 
 The cost is one network hop from Fly `iad` to AWS `us-east-1`. Both are in Northern Virginia.
 
+Neon suspends the database after five minutes without a query and bills nothing while it is suspended. The control plane stops querying while it has no work ([configuration.md](../docs/configuration.md)), so without sandboxes the database mostly sleeps. Leave scale to zero on, and keep the compute's minimum size at 0.25 CU: a few background queries never need more.
+
 ## Not verified
 
 No cloud credentials were available when this was written. The stack type-checks against the installed `alchemy` packages (`bun run typecheck`). **`alchemy plan` and `alchemy deploy` have never been run**, so everything below is taken from the documentation and the provider source, not from a real deploy.

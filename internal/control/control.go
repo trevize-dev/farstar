@@ -122,6 +122,11 @@ type tuning struct {
 
 	reconcileEvery time.Duration
 	livenessEvery  time.Duration
+	// dormantCheckEvery is how often an awake control plane checks whether
+	// it can go dormant (dormancy.go); zero keeps it awake.
+	// dormantWakeEvery is the longest it stays dormant without a reason.
+	dormantCheckEvery time.Duration
+	dormantWakeEvery  time.Duration
 	// idleCheckEvery is how often the agent of a sandbox with an auto-stop
 	// session is asked about activity.
 	idleCheckEvery time.Duration
@@ -183,8 +188,12 @@ func defaultTuning() tuning {
 		cleanupGrace: time.Minute,
 		cleanupRetry: 30 * time.Second,
 
-		reconcileEvery:  5 * time.Second,
-		livenessEvery:   2 * time.Minute,
+		reconcileEvery: 5 * time.Second,
+		livenessEvery:  2 * time.Minute,
+
+		dormantCheckEvery: time.Minute,
+		dormantWakeEvery:  time.Hour,
+
 		idleCheckEvery:  30 * time.Second,
 		poolBurst:       5,
 		poolBackoff:     30 * time.Second,
@@ -267,6 +276,8 @@ type Server struct {
 	runWG sync.WaitGroup
 	// kick wakes the pool reconciler after a claim.
 	kick chan struct{}
+	// dorm lets the database sleep while there is nothing to do.
+	dorm *dormancy
 }
 
 // counters count what bootstrap did, for logs and tests.
@@ -338,6 +349,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		base:      base,
 		cancel:    cancel,
 		kick:      make(chan struct{}, 1),
+		dorm:      newDormancy(),
 		boat:      boat,
 		publicURL: publicURL,
 		boatName:  boatProvider,
@@ -393,16 +405,27 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle(farstarv1connect.NewEnvironmentServiceHandler(environmentAPI{s}, opts))
 	mux.Handle(farstarv1connect.NewPublicPortServiceHandler(publicPortAPI{s}, opts))
 	s.mountSignIn(mux)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		defer cancel()
-		if err := s.store.db.Ping(ctx); err != nil {
-			http.Error(w, "database unavailable", http.StatusServiceUnavailable)
-			return
+	api := http.MaxBytesHandler(mux, maxRequestBytes)
+	root := http.NewServeMux()
+	// A dormant control plane answers without the database, so the health
+	// checks do not keep it awake (dormancy.go).
+	root.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if !s.dorm.isDormant() {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			if err := s.store.db.Ping(ctx); err != nil {
+				http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+				return
+			}
 		}
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	return http.MaxBytesHandler(mux, maxRequestBytes)
+	// Every other request wakes a dormant control plane.
+	root.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.dorm.touch()
+		api.ServeHTTP(w, r)
+	}))
+	return root
 }
 
 // Handler serves the Connect services of farstar.v1 and GET /healthz.
@@ -431,6 +454,9 @@ func (s *Server) Run(ctx context.Context) error {
 			t := time.NewTicker(s.tune.reconcileEvery)
 			defer t.Stop()
 			for {
+				if s.dorm.waitAwake(ctx) != nil {
+					return
+				}
 				if err := fn(ctx); err != nil && ctx.Err() == nil {
 					s.log.Error("reconciler pass failed", "loop", name, "error", err)
 				}
@@ -455,6 +481,7 @@ func (s *Server) Run(ctx context.Context) error {
 	loop("signins", nil, s.reapSignIns)
 	loop("suspensions", nil, s.enforceSuspensions)
 	loop("deletions", nil, s.processDeletions)
+	wg.Go(func() { s.superviseDormancy(ctx) })
 	wg.Go(func() { s.syncRates(ctx) })
 	wg.Go(func() { _ = s.gate.Run(ctx) })
 	wg.Wait()

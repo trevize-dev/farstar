@@ -46,6 +46,8 @@ Each `*_ADDR` may be a comma-separated list, such as `127.0.0.1:8081,172.17.0.1:
 
 Every listener answers `GET /healthz` with `200` when it is ready. `farstar healthcheck` probes the modes enabled in its environment and exits non-zero when one is not ready, or when `FARSTAR_MODES` is not valid, so container health checks need no other tool.
 
+The control plane goes dormant when the database holds nothing for its background loops to do (no sandbox being created or running, no warm pool, no tenant being deleted) and no request came in for a minute. The loops then stop and `GET /healthz` answers without asking the database, so a database that scales to zero, such as Neon's, can suspend. The next request wakes it, as does the earliest due work the database names (a stopped sandbox that expires, a provider delete to retry). Work written to the database by another process, such as `farstar server tenants delete`, is picked up within an hour at the latest.
+
 On `SIGTERM` the server stops accepting on every listener at once and gives in-flight requests and egress tunnels up to 20 seconds. It then waits for the control plane's background loops, closes the egress proxy, then the control plane and its database pool, then the relay's agent tunnels.
 
 ## Provider addresses
