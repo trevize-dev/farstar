@@ -577,8 +577,10 @@ func (s *Server) claimFromPool(ctx context.Context, pool *poolRow, in createInpu
 	}
 }
 
-// wake nudges the pool reconciler.
+// wake nudges the pool reconciler, waking the control plane if it is
+// dormant.
 func (s *Server) wake() {
+	s.dorm.touch()
 	select {
 	case s.kick <- struct{}{}:
 	default:
